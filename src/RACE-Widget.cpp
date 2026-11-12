@@ -608,6 +608,39 @@ void RaceWidget::DrawCameraHelpMarker()
 	FUCK::DrawCameraHelpMarker(FUCK::CameraSessionFlags::kNone, "$RACE_CamTooltip_KBM"_T, "$RACE_CamTooltip_GP"_T);
 }
 
+// FUCK's button padding, which goes by the font's size (its widget scale, the size over 30)
+static float ButtonPad(float a_pad)
+{
+	return a_pad * FUCK::GetTextLineHeight() / 30.0f;
+}
+
+// FUCK's icon button is square, the line's height and its padding either way, unless the icon's wider
+static float IconButtonWidth(const char* a_icon)
+{
+	const ImVec2 size = FUCK::CalcTextSize(a_icon);
+	return std::max(size.y, size.x) + ButtonPad(7.0f) * 2.0f;
+}
+
+// A checkbox with its label before it, the box's edge at a_right. FUCK lays the label out in its label face with gaps of its own, and
+// puts its row gap above it, so it's placed by the width it took and the gap it was given last frame. The gap's taken back, keeping
+// the sculpt tab's rows as tall as the other tabs', so the buttons below don't move between them
+bool RaceWidget::DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_right, float& a_width)
+{
+	if (a_width <= 0.0f)
+		a_width = FUCK::CalcTextSize(a_label).x + ButtonPad(8.0f) + FUCK::GetFrameHeight();
+
+	FUCK::SetCursorPosY(FUCK::GetCursorPos().y - _tuckedRowGap);
+	const float callY = FUCK::GetCursorScreenPos().y;
+	FUCK::SetCursorPosX(a_right - a_width);
+
+	const bool changed = FUCK::Checkbox(a_label, a_value, false);
+
+	// The row reaches past the box by FUCK's trailing padding
+	_tuckedRowGap = FUCK::GetItemRectMin().y - callY;
+	a_width       = FUCK::GetItemRectSize().x - ButtonPad(16.0f);
+	return changed;
+}
+
 void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 {
 	bool isGamepad    = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
@@ -620,15 +653,12 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 
 	float spacingX = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
 
-	float clusterScale = GetClusterScale();
-	float dynScale     = FUCK::GetGlobalScale() * clusterScale;
-
-	float btnPadX    = 8.0f * dynScale;
-	float gearWidth  = FUCK::CalcTextSize(ICON_FA_GEAR).x + (btnPadX * 2.0f);
+	float btnPadX    = ButtonPad(8.0f);
+	float gearWidth  = IconButtonWidth(ICON_FA_GEAR);
 	float toolsWidth = gearWidth;
 
 	if (hasLight || hasLightStudio) {
-		toolsWidth += spacingX + FUCK::CalcTextSize(ICON_FA_LIGHTBULB).x + (btnPadX * 2.0f);
+		toolsWidth += spacingX + IconButtonWidth(ICON_FA_LIGHTBULB);
 	}
 	if (hasEquipBtn) {
 		toolsWidth += spacingX + FUCK::CalcTextSize("$RACE_EquipBtn"_T).x + (btnPadX * 2.0f);
@@ -776,10 +806,7 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 	}
 
 	if (hasCam) {
-		float clusterScale = GetClusterScale();
-		float dynScale     = FUCK::GetGlobalScale() * clusterScale;
-		float btnPadX      = 8.0f * dynScale;
-		float resetWidth   = FUCK::CalcTextSize("$RACE_ResetCam"_T).x + (btnPadX * 2.0f);
+		float resetWidth = FUCK::CalcTextSize("$RACE_ResetCam"_T).x + (ButtonPad(8.0f) * 2.0f);
 
 		FUCK::SetCursorPosX(a_rowStartX + a_comboWidth - resetWidth);
 
@@ -953,6 +980,9 @@ void RaceWidget::DrawMainPanel()
 
 	float rowStartX = FUCK::GetCursorPos().x;
 
+	// Where the buttons sit, for the sculpt tab to put its own in the same place
+	_playbackRowY = FUCK::GetCursorPos().y;
+
 	DrawPlaybackControls();
 	DrawToolButtons(comboWidth, rowStartX);
 	DrawCameraHelpMarker();
@@ -1117,24 +1147,15 @@ void RaceWidget::DrawSculptPanel()
 
 	FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(3.0f)));
 
-	// Calculate checkbox width: Checkbox Square + Spacing + Text
-	float cbSquare = FUCK::GetFrameHeight();
-
-	float cbTextMirror  = FUCK::CalcTextSize("$RACE_DisableMirror"_T).x;
-	float cbWidthMirror = cbSquare + spacingX + cbTextMirror;
-
-	FUCK::SetCursorPosX(rowStartX + comboWidth - cbWidthMirror);
-	if (FUCK::Checkbox("$RACE_DisableMirror"_T, &Prefs().disableMirror, false)) {
+	// The boxes centred over the stop button, the last of the row below. FUCK's box is 36 at its widget scale, as a square
+	const float stopWidth = IconButtonWidth(ICON_FA_STOP);
+	const float boxSize   = std::round(ButtonPad(36.0f));
+	const float right     = rowStartX + comboWidth - (stopWidth - boxSize) * 0.5f;
+	if (DrawTuckedCheckbox("$RACE_DisableMirror"_T, &Prefs().disableMirror, right, _mirrorRowWidth)) {
 		SaveSettings();
 		ApplyMirrorLock();
 	}
-
-	float cbTextFreeze  = FUCK::CalcTextSize("$RACE_FreezeWireframe"_T).x;
-	float cbWidthFreeze = cbSquare + spacingX + cbTextFreeze;
-
-	FUCK::SetCursorPosX(rowStartX + comboWidth - cbWidthFreeze);
-
-	if (FUCK::Checkbox("$RACE_FreezeWireframe"_T, &_freezeWireframe, false)) {}
+	DrawTuckedCheckbox("$RACE_FreezeWireframe"_T, &_freezeWireframe, right, _freezeRowWidth);
 
 	if (drewRef) {
 		FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(3.0f)));
@@ -1145,13 +1166,15 @@ void RaceWidget::DrawSculptPanel()
 	auto        animManager = RaceAnimManager::GetSingleton();
 	const char* playIcon    = animManager->IsFrozen() ? ICON_FA_PLAY : ICON_FA_PAUSE;
 
-	float dynScale = FUCK::GetGlobalScale() * clusterScale;
-	float btnPadX  = 8.0f * dynScale;
-
-	float playWidth = FUCK::CalcTextSize(playIcon).x + (btnPadX * 2.0f);
-	float stopWidth = FUCK::CalcTextSize(ICON_FA_STOP).x + (btnPadX * 2.0f);
+	float playWidth = IconButtonWidth(playIcon);
 
 	float controlsWidth = playWidth + spacingX + stopWidth;
+
+	// Exactly where the other tabs have them, so they don't move as the tabs change. Only from within a row of there, so a tab with a
+	// row more than the others keeps clear of it
+	const float rowY = FUCK::GetCursorPos().y;
+	if (_playbackRowY > 0.0f && std::abs(rowY - _playbackRowY) < FUCK::GetFrameHeight())
+		FUCK::SetCursorPosY(_playbackRowY);
 
 	FUCK::SetCursorPosX(rowStartX + comboWidth - controlsWidth);
 	DrawPlaybackControls();

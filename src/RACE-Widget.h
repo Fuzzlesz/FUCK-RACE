@@ -19,6 +19,7 @@ public:
 	void DrawPlaybackControls();
 	void DrawToolButtons(float a_comboWidth, float a_rowStartX);
 	void DrawCameraHelpMarker();
+	bool DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_right, float& a_width);
 	void DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow = false);
 
 	void OnAdvanceMovie(RE::RaceSexMenu* a_menu);
@@ -88,6 +89,12 @@ private:
 	bool _showLightSettings  = false;
 
 	bool _freezeWireframe = false;
+
+	// The sculpt tab's checkboxes, as FUCK laid them out last frame (see DrawTuckedCheckbox)
+	float _tuckedRowGap   = 0.0f;
+	float _mirrorRowWidth = 0.0f;
+	float _freezeRowWidth = 0.0f;
+	float _playbackRowY   = 0.0f;  // the buttons' row on the main tabs, as last drawn
 
 	int _lastMode = -1;
 };
