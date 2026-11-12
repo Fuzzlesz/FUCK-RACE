@@ -486,6 +486,7 @@ void RaceWidget::Draw()
 		DrawFittingRoomPanel();
 	} else if (showColor) {
 		RaceColorPicker::GetSingleton()->Draw(baseWidth);
+		DrawCameraHelpMarkerSpace();
 	} else if (currentMode == 3) {
 		if (!isGamepad) {
 			DrawSculptPanel();
@@ -606,6 +607,17 @@ void RaceWidget::DrawCameraHelpMarker()
 	// Pull the help marker inwards
 	FUCK::SameLine(0.0f, FUCK::Scale(2.0f));
 	FUCK::DrawCameraHelpMarker(FUCK::CameraSessionFlags::kNone, "$RACE_CamTooltip_KBM"_T, "$RACE_CamTooltip_GP"_T);
+}
+
+// The help marker's place without it, unseen and unhovered, for panels without the camera controls. Every panel is then as wide,
+// so the widget, held by its right edge, doesn't shift between them
+void RaceWidget::DrawCameraHelpMarkerSpace()
+{
+	FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+	FUCK::BeginDisabled();
+	DrawCameraHelpMarker();
+	FUCK::EndDisabled();
+	FUCK::PopStyleVar();
 }
 
 // FUCK's button padding, which goes by the font's size (its widget scale, the size over 30)
@@ -1019,13 +1031,8 @@ void RaceWidget::DrawFittingRoomPanel()
 	DrawPlaybackControls();
 	DrawToolButtons(comboWidth, rowStartX);
 
-	// Fitting Room moves the camera itself for now, so the camera controls don't apply. The marker keeps its place, unseen and
-	// unhovered, so the row stays as wide as in RaceMenu and the settings opening below don't push it across
-	FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
-	FUCK::BeginDisabled();
-	DrawCameraHelpMarker();
-	FUCK::EndDisabled();
-	FUCK::PopStyleVar();
+	// Fitting Room moves the camera itself for now, so the camera controls don't apply
+	DrawCameraHelpMarkerSpace();
 
 	if (_showSettings) {
 		DrawSettingsPanel(false);

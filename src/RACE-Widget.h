@@ -19,6 +19,7 @@ public:
 	void DrawPlaybackControls();
 	void DrawToolButtons(float a_comboWidth, float a_rowStartX);
 	void DrawCameraHelpMarker();
+	void DrawCameraHelpMarkerSpace();
 	bool DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_right, float& a_width);
 	void DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow = false);
 
