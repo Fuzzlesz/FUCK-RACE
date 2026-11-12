@@ -989,6 +989,14 @@ void RaceWidget::DrawFittingRoomPanel()
 	DrawPlaybackControls();
 	DrawToolButtons(comboWidth, rowStartX);
 
+	// Fitting Room moves the camera itself for now, so the camera controls don't apply. The marker keeps its place, unseen and
+	// unhovered, so the row stays as wide as in RaceMenu and the settings opening below don't push it across
+	FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+	FUCK::BeginDisabled();
+	DrawCameraHelpMarker();
+	FUCK::EndDisabled();
+	FUCK::PopStyleVar();
+
 	if (_showSettings) {
 		DrawSettingsPanel(false);
 	}
