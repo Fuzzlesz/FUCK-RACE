@@ -269,16 +269,13 @@ void RaceCamera::SyncQuickZoomButton()
 
 void RaceCamera::UpdateWireframeLock()
 {
-	// Lock out camera interaction if a mouse button was clicked down inside the sculpt wireframe
+	// The camera leaves the mouse alone over the sculpt wireframe, and through a drag begun there. Set while the mouse is only over it,
+	// as FUCK holds a right or middle press back from the game the moment it lands, before this next runs, so a lock set by the press
+	// itself came too late for RaceMenu to see the press that turns the head
 	bool isInteractDown = FUCK::IsInputDown(Keys::kMouse_Right) || FUCK::IsMouseDown(2);
-
 	if (!isInteractDown) {
-		_wireframeLock = false;
-	} else if (!_wasInteractDown && IsMouseOverWireframe()) {
-		_wireframeLock = true;
+		_wireframeLock = IsMouseOverWireframe();
 	}
-
-	_wasInteractDown = isInteractDown;
 }
 
 void RaceCamera::SyncCameraTab()

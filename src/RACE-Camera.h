@@ -42,7 +42,6 @@ private:
 	float _cameraRate      = 5.0f;
 	bool  _wasRateUp       = false;
 	bool  _wasRateDown     = false;
-	bool  _wasInteractDown = false;
 	bool  _wireframeLock   = false;
 	bool  _isTakenOver     = false;  // another plugin took the camera, so don't take it back until RaceMenu reopens
 	bool  _wasFramed       = false;
