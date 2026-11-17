@@ -786,7 +786,7 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 
 	float hFov    = 0.0f;
 	float vFov    = 0.0f;
-	bool  drawFov = Prefs().showFov && !a_isRaceTab && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
+	bool  drawFov = Prefs().showAdvanced && Prefs().showFov && !a_isRaceTab && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
 
 	if (!hasCam && !drawCheckbox && !drawFov) {
 		if (a_reserveRow) {
