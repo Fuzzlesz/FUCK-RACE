@@ -568,6 +568,8 @@ void RaceWidget::DrawPlaybackControls()
 	bool        isFrozen    = animManager->IsFrozen();
 	const char* playIcon    = isFrozen ? ICON_FA_PLAY : ICON_FA_PAUSE;
 
+	const float startX = FUCK::GetCursorScreenPos().x;
+
 	FUCK::PushID("RACE_PlayToggle");
 	if (FUCK::Button(playIcon)) {
 		if (isFrozen) {
@@ -602,6 +604,8 @@ void RaceWidget::DrawPlaybackControls()
 		FUCK::SetTooltip("$RACE_StopTooltip"_T);
 	}
 	FUCK::PopID();
+
+	_playbackW = FUCK::GetItemRectMax().x - startX;
 }
 
 void RaceWidget::DrawCameraHelpMarker()
@@ -655,6 +659,36 @@ bool RaceWidget::DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_
 	return changed;
 }
 
+// The tool buttons' row width, from each button's width as last drawn, so the row ends where the combo does the frame a button comes
+// or goes (the light when switching between mouse and pad)
+float RaceWidget::ToolsWidth() const
+{
+	const bool isGamepad      = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
+	const bool hasLightStudio = !isGamepad && RaceLightManager::GetSingleton()->HasLightStudio() && (_isFittingRoomOpen || !_isRaceMenuOpen);
+	const bool hasEquipBtn    = !isGamepad && RaceEquipManager::GetSingleton()->HasItems();
+	const bool hasLight       = SKEE64Compat::IsPresent() && !isGamepad && _isRaceMenuOpen && !_isFittingRoomOpen;
+	const float spacingX      = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+
+	float width = _gearW > 0.0f ? _gearW : IconButtonWidth(ICON_FA_GEAR);
+	if (hasLight || hasLightStudio)
+		width += spacingX + (_lightW > 0.0f ? _lightW : IconButtonWidth(ICON_FA_LIGHTBULB));
+	if (hasEquipBtn)
+		width += spacingX + (_equipW > 0.0f ? _equipW : FUCK::CalcTextSize("$RACE_EquipBtn"_T).x + ButtonPad(8.0f) * 2.0f);
+	return width;
+}
+
+// With the idle pickers hidden there's nothing above for the row to span, so the playback buttons gather at the right beside the tools
+void RaceWidget::GatherPlaybackRow(float a_comboWidth, float a_rowStartX)
+{
+	if (!Prefs().hideIdles)
+		return;
+
+	const float spacingX  = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const float playbackW = _playbackW > 0.0f ? _playbackW : IconButtonWidth(ICON_FA_PLAY) * 2.0f + spacingX;
+	const float rowW      = playbackW + spacingX + ToolsWidth();
+	FUCK::SetCursorPosX(std::max(a_rowStartX, a_rowStartX + a_comboWidth - rowW));
+}
+
 void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 {
 	bool isGamepad    = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
@@ -665,18 +699,7 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 	bool hasEquipBtn    = (!isGamepad && eqManager->HasItems());
 	bool hasLight       = (SKEE64Compat::IsPresent() && !isGamepad && _isRaceMenuOpen && !_isFittingRoomOpen);
 
-	float spacingX = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
-
-	float btnPadX    = ButtonPad(8.0f);
-	float gearWidth  = IconButtonWidth(ICON_FA_GEAR);
-	float toolsWidth = gearWidth;
-
-	if (hasLight || hasLightStudio) {
-		toolsWidth += spacingX + IconButtonWidth(ICON_FA_LIGHTBULB);
-	}
-	if (hasEquipBtn) {
-		toolsWidth += spacingX + FUCK::CalcTextSize("$RACE_EquipBtn"_T).x + (btnPadX * 2.0f);
-	}
+	const float toolsWidth = ToolsWidth();
 
 	FUCK::SameLine();
 	float currentX = FUCK::GetCursorPos().x;
@@ -687,7 +710,9 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 	}
 
 	if (hasEquipBtn) {
-		if (FUCK::Button("$RACE_EquipBtn"_T)) {
+		const bool equipClicked = FUCK::Button("$RACE_EquipBtn"_T);
+		_equipW                 = FUCK::GetItemRectSize().x;
+		if (equipClicked) {
 			if (FUCK::GetTime() - eqManager->GetLastCloseTime() > 0.25) {
 				eqManager->ToggleWindow();
 				if (eqManager->IsWindowOpen()) {
@@ -727,6 +752,7 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 		}
 
 		lightBtnMax = FUCK::GetItemRectMax();
+		_lightW     = FUCK::GetItemRectSize().x;
 
 		if (FUCK::IsItemClicked(1)) {
 			openLightKBM = true;  // Queue the open request
@@ -747,6 +773,7 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 		if (FUCK::Button(ICON_FA_LIGHTBULB)) {
 			SKSE::GetMessagingInterface()->Dispatch(0x1001, nullptr, 0, "FUCK-LIGHT");
 		}
+		_lightW = FUCK::GetItemRectSize().x;
 		if (FUCK::IsItemHovered(0)) {
 			FUCK::SetTooltip("$RACE_LightStudio"_T);
 		}
@@ -754,7 +781,9 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 		FUCK::SameLine();
 	}
 
-	if (FUCK::Button(ICON_FA_GEAR)) {
+	const bool gearClicked = FUCK::Button(ICON_FA_GEAR);
+	_gearW                 = FUCK::GetItemRectSize().x;
+	if (gearClicked) {
 		_showSettings = !_showSettings;
 		if (_showSettings) {
 			_settingsJustOpened = true;
@@ -997,6 +1026,7 @@ void RaceWidget::DrawMainPanel()
 	// Where the buttons sit, for the sculpt tab to put its own in the same place
 	_playbackRowY = FUCK::GetCursorPos().y;
 
+	GatherPlaybackRow(comboWidth, rowStartX);
 	DrawPlaybackControls();
 	DrawToolButtons(comboWidth, rowStartX);
 	DrawCameraHelpMarker();
@@ -1030,6 +1060,7 @@ void RaceWidget::DrawFittingRoomPanel()
 
 	float rowStartX = FUCK::GetCursorPos().x;
 
+	GatherPlaybackRow(comboWidth, rowStartX);
 	DrawPlaybackControls();
 	DrawToolButtons(comboWidth, rowStartX);
 

@@ -13,15 +13,17 @@ public:
 	void DrawFittingRoomPanel();
 	void DrawSettingsPanel(bool a_includeCamera);
 
-	void DrawIdleSelector(float a_comboWidth, bool& a_requestFocus);
-	bool DrawReferenceSelector(float a_comboWidth, bool* a_requestFocus = nullptr);
-	bool DrawCameraPresets(float a_comboWidth);
-	void DrawPlaybackControls();
-	void DrawToolButtons(float a_comboWidth, float a_rowStartX);
-	void DrawCameraHelpMarker();
-	void DrawCameraHelpMarkerSpace();
-	bool DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_right, float& a_width);
-	void DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow = false);
+	void  DrawIdleSelector(float a_comboWidth, bool& a_requestFocus);
+	bool  DrawReferenceSelector(float a_comboWidth, bool* a_requestFocus = nullptr);
+	bool  DrawCameraPresets(float a_comboWidth);
+	void  DrawPlaybackControls();
+	void  DrawToolButtons(float a_comboWidth, float a_rowStartX);
+	float ToolsWidth() const;
+	void  GatherPlaybackRow(float a_comboWidth, float a_rowStartX);
+	void  DrawCameraHelpMarker();
+	void  DrawCameraHelpMarkerSpace();
+	bool  DrawTuckedCheckbox(const char* a_label, bool* a_value, float a_right, float& a_width);
+	void  DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow = false);
 
 	void OnAdvanceMovie(RE::RaceSexMenu* a_menu);
 
@@ -96,6 +98,12 @@ private:
 	float _mirrorRowWidth = 0.0f;
 	float _freezeRowWidth = 0.0f;
 	float _playbackRowY   = 0.0f;  // the buttons' row on the main tabs, as last drawn
+
+	// The buttons' widths as last drawn, as FUCK sizes its own. Estimated until they've been drawn
+	float _playbackW = 0.0f;
+	float _gearW     = 0.0f;
+	float _lightW    = 0.0f;
+	float _equipW    = 0.0f;
 
 	int _lastMode = -1;
 };
