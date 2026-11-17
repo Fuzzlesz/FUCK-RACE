@@ -51,19 +51,19 @@ void RaceWidget::DrawSettingsPanel(bool a_includeCamera)
 
 		bool changed = false;
 
+		changed |= DrawGeneralSettings();
+
+		// The camera settings, under Show Advanced, as most never change them
 		if (a_includeCamera) {
-			changed |= DrawCameraSettings();
+			changed |= FUCK::Checkbox("$RACE_ShowAdvanced"_T, &prefs.showAdvanced, true, true);
+			if (prefs.showAdvanced) {
+				changed |= DrawCameraSettings();
+			}
+			FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));
 		}
 
 		// Consume the flag even when the camera tabs aren't drawn, so it can't go stale
 		_settingsJustOpened = false;
-
-		changed |= DrawGeneralSettings();
-
-		if (a_includeCamera) {
-			changed |= FUCK::Checkbox("$RACE_ShowAdvanced"_T, &prefs.showAdvanced, true, true);
-			FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));
-		}
 
 		if (changed) {
 			SaveSettings();
@@ -83,19 +83,16 @@ bool RaceWidget::DrawCameraSettings()
 	auto& prefs   = RaceSettings::GetSingleton()->widget;
 	bool  changed = false;
 
-	// FUCK saves its own camera settings, so only our own changes are reported
-	auto flags = FUCK::CameraSettingsFlags::kNone;
-	if (prefs.showAdvanced) {
-		flags = flags | FUCK::CameraSettingsFlags::kSpeeds;
-	}
+	// FUCK saves its own camera settings, so only our own changes are reported. Its toggles, then Show FOV, then its speeds
+	FUCK::DrawCameraSettings(FUCK::CameraSettingsFlags::kNone);
+
+	changed |= FUCK::Checkbox("$RACE_ShowFov"_T, &prefs.showFov, true, true);
+
+	auto flags = FUCK::CameraSettingsFlags::kSpeeds | FUCK::CameraSettingsFlags::kNoToggles;
 	if (_settingsJustOpened) {
 		flags = flags | FUCK::CameraSettingsFlags::kSelectDeviceTab;
 	}
 	FUCK::DrawCameraSettings(flags);
-
-	if (prefs.showAdvanced) {
-		changed |= FUCK::Checkbox("$RACE_ShowFov"_T, &prefs.showFov, true, true);
-	}
 
 	return changed;
 }
