@@ -33,6 +33,24 @@ namespace SKEE64Compat
 	}
 }
 
+// Menu Studio's settings popup, which opens over the Fitting Room where the widget sits. Found by name each time, as Menu Studio
+// may load after us, and an older one without the export just never reports it open
+namespace MenuStudioCompat
+{
+	inline bool IsSettingsOpen()
+	{
+		using Fn            = bool (*)();
+		static HMODULE dll  = nullptr;
+		static Fn      open = nullptr;
+		if (!dll) {
+			dll = GetModuleHandleW(L"MenuStudio.dll");
+			if (dll)
+				open = reinterpret_cast<Fn>(GetProcAddress(dll, "MenuStudio_IsSettingsOpen"));
+		}
+		return open && open();
+	}
+}
+
 namespace FittingRoomCompat
 {
 	inline bool g_present = false;

@@ -337,7 +337,9 @@ bool RaceWidget::IsOpen() const
 		RaceReferenceManager::GetSingleton()->CloseAllWindows();
 	}
 
-	return isActive && !_isJournalOpen;
+	// Steps aside for Menu Studio's settings in the Fitting Room, where the two would overlap. Only hidden, so the session carries on
+	const bool stepAside = _isFittingRoomOpen && !_isRaceMenuOpen && MenuStudioCompat::IsSettingsOpen();
+	return isActive && !_isJournalOpen && !stepAside;
 }
 
 int RaceWidget::GetCurrentMode() const
