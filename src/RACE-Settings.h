@@ -11,6 +11,11 @@ struct WidgetSettings
 	bool showInFittingRoom = true;
 	bool showAdvanced      = false;
 	bool showFov           = false;
+
+	// The presets browser, in place of RaceMenu's own panel
+	bool  replacePresets = true;
+	int   portraitMode   = 0;     // missing portraits: 0 offers to make them, 1 makes them on opening, 2 leaves them
+	bool  matchRaceSex   = true;  // switch to the preset's race and sex before loading it
 };
 
 struct ColorSettings

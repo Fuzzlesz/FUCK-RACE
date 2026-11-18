@@ -31,19 +31,25 @@ void RaceWidget::DrawSettingsPanel(bool a_includeCamera)
 		FUCK::Separator();
 	}
 
-	float panelScale    = 0.9f;
-	float clusterScale  = GetClusterScale() * panelScale;
-	float settingsWidth = FUCK::Scale(440.0f * clusterScale);
+	float       panelScale   = 0.9f;
+	float       clusterScale = GetClusterScale() * panelScale;
+	const float panelWidth   = FUCK::GetContentRegionAvail().x;
 
 	FUCK::PushScale(clusterScale);
-	FUCK::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0.0f, FUCK::Scale(4.0f) * panelScale));
+	FUCK::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(FUCK::Scale(2.0f), FUCK::Scale(4.0f) * panelScale));
+
+	// The column and its padding no wider than the panel, as the combos stretch to the column's edge and the window would cut
+	// off their outline past it
+	const float cellPad       = FUCK::GetStyleVarVec(ImGuiStyleVar_CellPadding).x;
+	const float settingsWidth = std::max(1.0f, std::min(FUCK::Scale(440.0f * clusterScale), panelWidth - cellPad * 2.0f));
 
 	// RB is held to keep gamepad focus on the widget, so stop it also acting as ImGui's
 	// x10 "tweak fast" modifier, which would make every d-pad press skip ten steps
 	FUCK::PushGamepadTweakFastDisabled();
 
-	if (FUCK::BeginTable("SettingsWidthLocker", 1, FUCK::TableFlags::kSizingFixedFit, ImVec2(settingsWidth, 0.0f))) {
-		FUCK::TableSetupColumn("SettingsCol", FUCK::TableColumnFlags::kWidthFixed, settingsWidth);
+	if (FUCK::BeginTable("SettingsWidthLocker", 1, FUCK::TableFlags::kSizingFixedFit, ImVec2(settingsWidth + cellPad * 2.0f, 0.0f))) {
+		// Unclipped, as a combo's black outline is drawn outside its frame and the cell would cut it off
+		FUCK::TableSetupColumn("SettingsCol", FUCK::TableColumnFlags::kWidthFixed | FUCK::TableColumnFlags::kNoClip, settingsWidth);
 		FUCK::TableNextRow();
 		FUCK::TableNextColumn();
 
@@ -107,6 +113,14 @@ bool RaceWidget::DrawGeneralSettings()
 
 	if (FittingRoomCompat::IsPresent()) {
 		changed |= FUCK::Checkbox("$RACE_ShowInFittingRoom"_T, &prefs.showInFittingRoom, true, true);
+	}
+
+	if (SKEE64Compat::IsPresent()) {
+		changed |= FUCK::Checkbox("$RACE_ReplacePresets"_T, &prefs.replacePresets, true, true);
+		if (prefs.replacePresets) {
+			const char* modes[] = { "$RACE_PortraitsAsk"_T, "$RACE_PortraitsAuto"_T, "$RACE_PortraitsNever"_T };
+			changed |= FUCK::Combo("$RACE_PortraitMode"_T, &prefs.portraitMode, modes, IM_ARRAYSIZE(modes));
+		}
 	}
 
 	FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));

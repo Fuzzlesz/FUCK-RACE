@@ -8,6 +8,8 @@ namespace Keys = RACE::Keys;
 namespace
 {
 	constexpr float RIGHT_INSET         = 334.0f;  // from the screen's right edge at 1080p, quickzoom framing.
+	constexpr float WIDE_MAX_DEPTH      = 400.0f;  // farther than RaceMenu ever puts its camera from the head, so a head past it is mid-rebuild
+	constexpr float FACE_SIZE           = 30.0f;   // the height framed round the head on the Presets tab, in game units
 
 	constexpr float GP_DPAD_MULT        =  0.5f;
 
@@ -48,31 +50,51 @@ namespace
 		return std::abs(a_lhs.x - a_rhs.x) < 0.01f && std::abs(a_lhs.y - a_rhs.y) < 0.01f && std::abs(a_lhs.z - a_rhs.z) < 0.01f;
 	}
 
-	// Find where RaceMenu's slider list ends on screen, to use as the left bound for framing Quick Zoom.
-	// Falls back to the default layout if a UI theme leaves it unreadable
-	float GetSliderPanelEdge()
+	// Where RaceMenu's slider list ends on screen, or nothing while it's slid away or a theme leaves it unreadable
+	std::optional<float> ReadSliderPanelEdge()
 	{
-		constexpr float DEFAULT_EDGE = 439.0f;  // slider list's right edge in default RaceMenu, in stage units
-
 		auto         movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
 		RE::GFxValue itemList, root, bounds, xMax;
 
-		// Use the slider list itself, as racePanel's bounds also include the hidden category tabs and come out far too wide
-		if (GetMenuMember("itemList", itemList) && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
+		// The slider list itself, as racePanel's bounds also include the hidden category tabs and come out far too wide
+		if (movie && GetMenuMember("itemList", itemList) && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
 			itemList.Invoke("getBounds", &bounds, &root, 1);
 			if (bounds.IsObject() && bounds.GetMember("xMax", &xMax) && xMax.IsNumber()) {
-				float edge = FUCK::TranslateScaleformToScreen(static_cast<float>(xMax.GetNumber()), 0.0f).x;
+				const float edge = FUCK::TranslateScaleformToScreen(static_cast<float>(xMax.GetNumber()), 0.0f).x;
 
-				// Ignore anything past mid-screen, as a theme has laid it out unexpectedly
+				// Ignore anything past mid-screen, as a theme has laid it out unexpectedly, and anything off it, as the list slides away
 				if (edge > 0.0f && edge < FUCK::GetDisplaySize().x * 0.5f)
 					return edge;
 			}
 		}
-
-		// Translate the width rather than the position, as the panel stays on the screen's left edge while stage x 0 moves inward on ultrawide
-		logger::warn("Quick Zoom: couldn't read RaceMenu's slider list edge, using the default layout");
-		return FUCK::TranslateScaleformToScreen(DEFAULT_EDGE, 0.0f).x - FUCK::TranslateScaleformToScreen(0.0f, 0.0f).x;
+		return std::nullopt;
 	}
+}
+
+float RaceCamera::GetSliderPanelEdge() const
+{
+	constexpr float DEFAULT_EDGE = 439.0f;  // slider list's right edge in default RaceMenu, in stage units
+
+	// Kept from the Sliders tab, as the other tabs slide the list away and a reading mid-slide comes up short
+	if (RaceWidget::GetSingleton()->IsOnSlidersTab()) {
+		if (const auto edge = ReadSliderPanelEdge())
+			_sliderEdge = std::max(_sliderEdge, *edge);
+	}
+	if (_sliderEdge > 0.0f)
+		return _sliderEdge;
+
+	// Translate the width rather than the position, as the panel stays on the screen's left edge while stage x 0 moves inward on ultrawide
+	if (!_warnedEdge) {
+		_warnedEdge = true;
+		logger::warn("RaceMenu's slider list edge couldn't be read, so the default layout's is used");
+	}
+	return FUCK::TranslateScaleformToScreen(DEFAULT_EDGE, 0.0f).x - FUCK::TranslateScaleformToScreen(0.0f, 0.0f).x;
+}
+
+void RaceCamera::MeasureSliderPanelEdge()
+{
+	if (const auto edge = ReadSliderPanelEdge())
+		_sliderEdge = std::max(_sliderEdge, *edge);
 }
 
 bool RaceCamera::IsMouseOverWireframe() const
@@ -169,6 +191,15 @@ void RaceCamera::Revert()
 	_wideShown = false;
 }
 
+namespace
+{
+	RE::NiAVObject* PlayerHead()
+	{
+		auto model = RE::PlayerCharacter::GetSingleton()->Get3D(false);
+		return model ? model->GetObjectByName("NPC Head [Head]") : nullptr;
+	}
+}
+
 void RaceCamera::ApplyWideScreen()
 {
 	auto root = RE::PlayerCamera::GetSingleton()->cameraRoot.get();
@@ -177,35 +208,89 @@ void RaceCamera::ApplyWideScreen()
 
 	const RE::NiPoint3 raceMenuPos = root->local.translate;
 
-	// Worked out again only when RaceMenu moves its camera, so the head's idle sway can't wiggle it
-	if (!_wideCached || !NearlyEqual(raceMenuPos, _wideCachedRaceMenuPos)) {
-		_wideCached = false;
+	RE::NiPoint3 shown;
+	if (!WideScreenPos(*root, raceMenuPos, shown))
+		return;
 
-		const float scale = WideScreenScale();
-		auto        model = RE::PlayerCharacter::GetSingleton()->Get3D(false);
-		auto        head  = model ? model->GetObjectByName("NPC Head [Head]") : nullptr;
-		if (scale < 1.01f || !head)
-			return;
-
-		// Back along the view (the camera looks down its y axis) by however much nearer than 16:9 RaceMenu put it, keeping it centred as it was
-		const auto&        rotate  = root->local.rotate;
-		const RE::NiPoint3 forward = { rotate.entry[0][1], rotate.entry[1][1], rotate.entry[2][1] };
-		const float        depth   = forward.Dot(head->world.translate - raceMenuPos);
-		if (depth < 1.0f)
-			return;
-
-		_wideCachedRaceMenuPos = raceMenuPos;
-		_wideCachedPos         = raceMenuPos - forward * ((scale - 1.0f) * depth);
-		_wideCached            = true;
-	}
-
-	root->local.translate = _wideCachedPos;
+	root->local.translate = shown;
 	RE::NiUpdateData ctx;
 	root->Update(ctx);
 
 	_wideRaceMenuPos = raceMenuPos;
-	_wideShownPos    = _wideCachedPos;
+	_wideShownPos    = shown;
 	_wideShown       = true;
+}
+
+bool RaceCamera::WideScreenPos(const RE::NiNode& a_root, const RE::NiPoint3& a_raceMenuPos, RE::NiPoint3& a_out)
+{
+	const float scale = WideScreenScale();
+	if (scale < 1.01f)
+		return false;
+
+	// Worked out again only when RaceMenu moves its camera, so the head's idle sway can't wiggle it
+	if (_wideCached && NearlyEqual(a_raceMenuPos, _wideCachedRaceMenuPos)) {
+		a_out = _wideCachedPos;
+		return true;
+	}
+	_wideCached = false;
+
+	// Back along the view (the camera looks down its y axis) by however much nearer than 16:9 RaceMenu put it, keeping it centred as it was
+	const auto*        head    = PlayerHead();
+	const auto&        rotate  = a_root.local.rotate;
+	const RE::NiPoint3 forward = { rotate.entry[0][1], rotate.entry[1][1], rotate.entry[2][1] };
+	const float        depth   = head ? forward.Dot(head->world.translate - a_raceMenuPos) : 0.0f;
+
+	// A head mid-rebuild would push the camera far out and keep it there, so the last good step's used until it's back in reach
+	if (depth < 1.0f || depth > WIDE_MAX_DEPTH) {
+		if (!_wideHasStep)
+			return false;
+		a_out = a_raceMenuPos + _wideStep;
+		return true;
+	}
+
+	_wideStep              = forward * -((scale - 1.0f) * depth);
+	_wideHasStep           = true;
+	_wideCachedRaceMenuPos = a_raceMenuPos;
+	_wideCachedPos         = a_raceMenuPos + _wideStep;
+	_wideCached            = true;
+	a_out                  = _wideCachedPos;
+	return true;
+}
+
+void RaceCamera::SetFaceFraming(bool a_on)
+{
+	_faceWanted = a_on;
+}
+
+void RaceCamera::HoldFraming(bool a_held)
+{
+	if (a_held == _framingHeld)
+		return;
+	_framingHeld = a_held;
+	FUCK::SetCameraFramingHeld(this, a_held);
+}
+
+void RaceCamera::ApplyFaceFraming()
+{
+	if (_faceWanted == _faceFramed || !FUCK::IsCameraSessionActive(this))
+		return;
+
+	FUCK::CameraScreenRect rect;
+	if (!GetFramingRect(rect))
+		return;
+
+	// The head framed as FUCK frames a body, from where the player stands rather than RaceMenu's camera, so its moves for a change of
+	// race or sex don't show, and the head's followed as it changes. The framing it had is put back after
+	if (_faceWanted) {
+		_faceWasFramed = FUCK::IsCameraBodyFramed(this);
+		FUCK::SetCameraPartFraming(this, "NPC Head [Head]", FACE_SIZE);
+		FUCK::SetCameraBodyFraming(this, true, rect);
+	} else {
+		FUCK::SetCameraPartFraming(this, nullptr);
+		if (!_faceWasFramed)
+			FUCK::SetCameraBodyFraming(this, false, rect);
+	}
+	_faceFramed = _faceWanted;
 }
 
 void RaceCamera::Update(float a_interval)
@@ -216,8 +301,10 @@ void RaceCamera::Update(float a_interval)
 	}
 
 	// Under FUCK's offsets, so they move from the corrected view
-	if (FUCK::IsCameraSessionActive(this))
+	if (FUCK::IsCameraSessionActive(this)) {
 		ApplyWideScreen();
+		ApplyFaceFraming();
+	}
 
 	FUCK::UpdateCamera(this, a_interval);
 }
@@ -390,6 +477,9 @@ void RaceCamera::EndSession()
 {
 	FUCK::EndCameraSession(this);
 	_isTakenOver = false;
+	_faceWanted  = false;
+	_faceFramed  = false;
+	_framingHeld = false;
 	_wasFramed   = false;
 	_cameraRate  = DEFAULT_CAMERA_RATE;
 }

@@ -54,6 +54,7 @@ add_subdirectory(extern/CommonLibSSE CommonLibSSE)
 
 # ---- Dependencies ----
 
+find_package(glaze CONFIG REQUIRED)
 find_package(imgui CONFIG REQUIRED)
 find_path(CLIB_UTIL_INCLUDE_DIRS "ClibUtil/utils.hpp")
 
@@ -115,6 +116,7 @@ target_link_libraries(
 	${PROJECT_NAME}
 	PRIVATE
 		CommonLibSSE::CommonLibSSE
+		glaze::glaze
 		imgui::imgui
 )
 

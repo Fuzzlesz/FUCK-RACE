@@ -11,6 +11,7 @@
 #include <ClibUtil/simpleINI.hpp>
 #include <ClibUtil/string.hpp>
 
+#include <glaze/glaze.hpp>
 #include <spdlog/sinks/basic_file_sink.h>
 
 using namespace std::literals;

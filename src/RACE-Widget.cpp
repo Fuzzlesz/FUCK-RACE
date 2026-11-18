@@ -9,6 +9,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-Presets.h"
 #include "RACE-Reference.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
@@ -52,6 +53,7 @@ void RaceWidget::Initialize()
 				}
 			} else {
 				widget->_cachedRaceMenuMovie = nullptr;
+				RacePresets::GetSingleton()->OnRaceMenuClose();
 			}
 		} else if (name == RE::JournalMenu::MENU_NAME) {
 			widget->_isJournalOpen = opening;
@@ -211,11 +213,13 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 					}
 
 					RaceColorPicker::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), menuInstance);
+					RacePresets::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), menuInstance);
 
 					menuInstance.SetMember("FUCK_HooksApplied", RE::GFxValue(true));
 				}
 
 				RaceColorPicker::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), menuInstance);
+				RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), menuInstance, GetCurrentMode());
 
 				// Apply Sculpt Panel Hooks
 				if (GetCurrentMode() == 3) {

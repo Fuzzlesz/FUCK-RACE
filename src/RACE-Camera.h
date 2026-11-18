@@ -23,6 +23,16 @@ public:
 
 	bool IsMouseOverWireframe() const;
 
+	// Where RaceMenu's slider list ends on screen, as last seen there, for framing and the presets panel's width
+	float GetSliderPanelEdge() const;
+	void  MeasureSliderPanelEdge();
+
+	// The head framed while the Presets window is open, put back as it was when it closes
+	void SetFaceFraming(bool a_on);
+
+	// The framing kept still through a preset's load, then moved once onto the new head, as the head's rebuilt in stages
+	void HoldFraming(bool a_held);
+
 private:
 	// ICameraClient
 	void OnCameraUpdate(FUCK::CameraControlState& a_state, float a_interval) override;
@@ -31,6 +41,8 @@ private:
 
 	void BeginSessionIfNeeded();
 	void ApplyWideScreen();
+	bool WideScreenPos(const RE::NiNode& a_root, const RE::NiPoint3& a_raceMenuPos, RE::NiPoint3& a_out);
+	void ApplyFaceFraming();
 	void SyncQuickZoomButton();
 	bool GetFramingRect(FUCK::CameraScreenRect& a_out) const;
 
@@ -53,4 +65,14 @@ private:
 	RE::NiPoint3 _wideCachedPos;
 	bool         _wideShown  = false;
 	bool         _wideCached = false;
+	RE::NiPoint3 _wideStep;             // the last good step back from RaceMenu's camera
+	bool         _wideHasStep = false;
+
+	bool _faceWanted    = false;
+	bool _faceFramed    = false;
+	bool _faceWasFramed = false;  // body framing as it was before the head was
+	bool _framingHeld   = false;
+
+	mutable float _sliderEdge = 0.0f;
+	mutable bool  _warnedEdge = false;
 };

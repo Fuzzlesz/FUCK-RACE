@@ -5,6 +5,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-Presets.h"
 #include "RACE-Reference.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
@@ -289,6 +290,71 @@ private:
 	ImVec2 _lastSize{};
 };
 
+class RacePresetsWindow : public FUCK::IWindow, public REX::Singleton<RacePresetsWindow>
+{
+public:
+	const char* Id() const override { return "RACE_Presets"; }
+	const char* Title() const override { return "$RACE_PresetsTitle"_T; }
+
+	void Draw() override
+	{
+		// Docked on the left at full height, as wide as RaceMenu's own panel, so a theme that widens it widens this too
+		const ImVec2 display = FUCK::GetDisplaySize();
+		const float  width   = GetDefaultSize().x;
+
+		// Slides in from the left as it opens, as a menu panel does, easing to a stop
+		constexpr double SLIDE_SECONDS = 0.25;
+		if (FUCK::IsWindowAppearing())
+			_openedAt = FUCK::GetTime();
+		const float t     = static_cast<float>(std::clamp((FUCK::GetTime() - _openedAt) / SLIDE_SECONDS, 0.0, 1.0));
+		const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+
+		FUCK::SetWindowSize(ImVec2(width, display.y));
+		FUCK::SetWindowPos(ImVec2(-width * (1.0f - eased), 0.0f));
+
+		RacePresets::GetSingleton()->DrawWindow();
+
+		_lastPos  = FUCK::GetWindowPos();
+		_lastSize = FUCK::GetWindowSize();
+	}
+
+	bool IsOpen() const override { return RacePresets::GetSingleton()->IsWindowOpen(); }
+	void SetOpen(bool) override {}
+
+	FUCK::WindowFlags GetFlags() const override
+	{
+		FUCK::WindowFlags flags =
+			FUCK::WindowFlags::kNoDecoration    |
+			FUCK::WindowFlags::kNoMove          |
+			FUCK::WindowFlags::kNoResize        |
+			FUCK::WindowFlags::kCustomPosition  |
+			FUCK::WindowFlags::kIgnoreUserScale ;
+
+		// The game keeps the mouse off the window, so the camera can still be turned beside it
+		ImVec2 mouse   = FUCK::GetMousePos();
+		bool   hovered = mouse.x <= _lastPos.x + _lastSize.x;
+		if (!hovered && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
+			flags = flags | FUCK::WindowFlags::kPassInputToGame;
+
+		return flags;
+	}
+
+	// RaceMenu's slider panel's width, with a little room, and never too narrow for the cards
+	ImVec2 GetDefaultSize() const override
+	{
+		const ImVec2 display = FUCK::GetDisplaySize();
+		const float  edge    = RaceCamera::GetSingleton()->GetSliderPanelEdge() + FUCK::Scale(16.0f);
+		return ImVec2(std::clamp(edge, FUCK::Scale(MIN_WIDTH), display.x * 0.6f), display.y);
+	}
+
+private:
+	static constexpr float MIN_WIDTH = 380.0f;  // at 1080p
+
+	double _openedAt = 0.0;
+	ImVec2 _lastPos{};
+	ImVec2 _lastSize{};
+};
+
 namespace FUCK_Register
 {
 	inline void Install()
@@ -299,9 +365,11 @@ namespace FUCK_Register
 		RaceEquipManager::GetSingleton()->Initialize();
 		RaceLightManager::GetSingleton()->Initialize();
 		RaceWidget::GetSingleton()->Initialize();
+		RacePresets::GetSingleton()->Initialize();
 
 		FUCK::RegisterWindow(RaceWidgetWindow::GetSingleton());
 		FUCK::RegisterWindow(RaceEquipWindow::GetSingleton());
 		FUCK::RegisterWindow(RaceLightWindow::GetSingleton());
+		FUCK::RegisterWindow(RacePresetsWindow::GetSingleton());
 	}
 }

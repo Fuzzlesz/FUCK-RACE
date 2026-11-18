@@ -4,6 +4,7 @@
   "dependencies": [
     "clib-util",
     "directxtk",
+    "glaze",
     "imgui",
     "rapidcsv",
     "simpleini",
