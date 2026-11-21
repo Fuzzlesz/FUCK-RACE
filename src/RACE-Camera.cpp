@@ -280,12 +280,19 @@ void RaceCamera::ApplyFaceFraming()
 		return;
 
 	// The head framed as FUCK frames a body, from where the player stands rather than RaceMenu's camera, so its moves for a change of
-	// race or sex don't show, and the head's followed as it changes. The framing it had is put back after
+	// race or sex don't show, and the head's followed as it changes. Kept at the view RaceMenu had, so opening the tab doesn't move the
+	// camera. The framing it had is put back after
 	if (_faceWanted) {
 		_faceWasFramed = FUCK::IsCameraBodyFramed(this);
-		FUCK::SetCameraPartFraming(this, "NPC Head [Head]", FACE_SIZE);
+		FUCK::SetCameraFramingKeepsView(this, true);
+		// Round the eyes, the middle of the head whatever its height, as the head bone sits at its base and a tall head ran off the top.
+		// The head bone if a skeleton lacks the eyes'
+		auto        model = RE::PlayerCharacter::GetSingleton()->Get3D(false);
+		const char* part  = model && model->GetObjectByName("NPCEyeBone") ? "NPCEyeBone" : "NPC Head [Head]";
+		FUCK::SetCameraPartFraming(this, part, FACE_SIZE);
 		FUCK::SetCameraBodyFraming(this, true, rect);
 	} else {
+		FUCK::SetCameraFramingKeepsView(this, false);
 		FUCK::SetCameraPartFraming(this, nullptr);
 		if (!_faceWasFramed)
 			FUCK::SetCameraBodyFraming(this, false, rect);
@@ -338,7 +345,8 @@ void RaceCamera::OnCameraUpdate(FUCK::CameraControlState& a_state, float)
 
 void RaceCamera::SyncQuickZoomButton()
 {
-	bool framed = FUCK::IsCameraBodyFramed(this);
+	// The face's framing isn't Quick Zoom's, so the toggle shows what it was before the Presets tab
+	bool framed = _faceFramed ? _faceWasFramed : FUCK::IsCameraBodyFramed(this);
 	if (framed == _wasFramed)
 		return;
 
@@ -458,13 +466,18 @@ void RaceCamera::SetCameraTabRate(float a_rate)
 	}
 }
 
-void RaceCamera::ToggleQuickZoom()
+bool RaceCamera::ToggleQuickZoom()
 {
+	// Not while the Presets tab frames the face, as the two would fight over the framing
+	if (_faceFramed || _faceWanted)
+		return false;
+
 	FUCK::CameraScreenRect rect;
 	if (!GetFramingRect(rect))
-		return;
+		return false;
 
 	FUCK::SetCameraBodyFraming(this, !FUCK::IsCameraBodyFramed(this), rect);
+	return true;
 }
 
 void RaceCamera::ResetOffsets()

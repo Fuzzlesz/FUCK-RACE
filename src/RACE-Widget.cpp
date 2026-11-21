@@ -151,8 +151,7 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 					public:
 						void Call(Params& a_params) override
 						{
-							RaceCamera::GetSingleton()->ToggleQuickZoom();
-							if (a_params.thisPtr) {
+							if (RaceCamera::GetSingleton()->ToggleQuickZoom() && a_params.thisPtr) {
 								RE::GFxValue bPlayerZoom;
 								if (a_params.thisPtr->GetMember("bPlayerZoom", &bPlayerZoom)) {
 									a_params.thisPtr->SetMember("bPlayerZoom", RE::GFxValue(!bPlayerZoom.GetBool()));
@@ -292,6 +291,17 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 
 					// The bar is already built, so build it again without the light. RaceMenu rebuilds it itself when the device changes
 					menuInstance.Invoke("updateBottomBar", nullptr, nullptr, 0);
+				}
+			}
+
+			// Its key too, Sneak (Ctrl), on every tab. Given a control no key matches, as RaceMenu sets it again on a change of device
+			if (FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad) {
+				RE::GFxValue lightControl, keyCode;
+				if (menuInstance.GetMember("_lightControl", &lightControl) && lightControl.IsObject() && lightControl.GetMember("keyCode", &keyCode) &&
+					!keyCode.IsUndefined()) {
+					RE::GFxValue none;
+					a_menu->uiMovie->CreateObject(&none);
+					menuInstance.SetMember("_lightControl", none);
 				}
 			}
 		}

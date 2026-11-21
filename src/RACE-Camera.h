@@ -14,7 +14,7 @@ public:
 
 	void EndSession();
 	void ResetOffsets();
-	void ToggleQuickZoom();
+	bool ToggleQuickZoom();  // false when it can't, e.g. on the Presets tab
 
 	bool IsCameraModified() { return FUCK::IsCameraModified(this); }
 
