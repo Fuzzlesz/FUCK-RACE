@@ -1,5 +1,6 @@
 #include "RACE-Presets.h"
 
+#include "API/FUCK_ModelRender.h"  // the portraits
 #include "API/IconsFontAwesome6.h"
 
 #include "RACE-Camera.h"
@@ -63,7 +64,8 @@ namespace
 	// A change of race or sex rebuilds the character, which RaceMenu shows with its loading icon
 	constexpr double kSwitchMin        = 0.25;
 	constexpr double kFramingSettle    = 0.2;   // the least a load holds the framing, for the head's rebuild to start
-	constexpr double kFramingStill     = 0.15;  // the head unmoved this long before the held framing moves onto it
+	constexpr double kFramingStill     = 0.3;   // the head unmoved this long before the held framing moves onto it, past its posing
+	constexpr double kFramingNoRebuild = 1.0;   // given up waiting for the model's rebuild, should a load not need one
 	constexpr float  kFramingStillMove = 0.2f;  // a frame's move small enough to count as still
 	constexpr double kFramingHoldMax   = 2.0;   // let go regardless after this
 	constexpr double kSwitchMax        = 6.0;
@@ -124,28 +126,23 @@ namespace
 	std::string ConfigDir() { return FUCK::PluginSettings().GetConfigDirectory(); }
 	std::string FavouritesPath() { return ConfigDir() + "\\presets.ini"; }
 
-	std::uint64_t Fnv1a64(std::string_view a_text)
-	{
-		std::uint64_t h = 0xCBF29CE484222325ull;
-		for (const unsigned char c : a_text) {
-			h ^= c;
-			h *= 0x100000001B3ull;
-		}
-		return h;
-	}
-
 	std::string Lower(std::string a_text)
 	{
 		std::ranges::transform(a_text, a_text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		return a_text;
 	}
 
-	// The preset's portrait, named for the file and when it last changed, so an edited preset gets a new one
-	std::string PortraitPath(const std::string& a_rel, const fs::path& a_file)
+	// The preset's portrait, named and foldered as the preset is, e.g. portraits\Nord\Male\Alvor.png, so it's easy to find
+	std::string PortraitPath(const std::string& a_rel)
+	{
+		return std::format("{}\\portraits\\{}", ConfigDir(), fs::path(a_rel).replace_extension(".png").string());
+	}
+
+	std::int64_t WriteTime(const fs::path& a_file)
 	{
 		std::error_code ec;
-		const auto      time = fs::last_write_time(a_file, ec).time_since_epoch().count();
-		return std::format("{}\\portraits\\{:016X}.png", ConfigDir(), Fnv1a64(Lower(a_rel) + "|" + std::to_string(time)));
+		const auto      time = fs::last_write_time(a_file, ec);
+		return ec ? 0 : static_cast<std::int64_t>(time.time_since_epoch().count());
 	}
 
 	bool GetCharGen(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
@@ -637,8 +634,9 @@ void RacePresets::Scan()
 			entry.rel         = rel.string();
 			entry.name        = it->path().stem().string();
 			entry.folder      = fs::path(entry.rel).parent_path().string();
-			entry.portrait    = PortraitPath(entry.rel, it->path());
-			entry.hasPortrait = fs::exists(entry.portrait, ec);
+			entry.portrait    = PortraitPath(entry.rel);
+			entry.fileTime    = WriteTime(it->path());
+			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >= entry.fileTime;  // remade once edited
 			found.push_back(std::move(entry));
 		}
 	}
@@ -656,7 +654,7 @@ void RacePresets::Scan()
 
 	// What's already loaded and read carries over, where the file hasn't changed
 	for (auto& entry : found) {
-		if (auto* old = Find(entry.rel); old && old->portrait == entry.portrait) {
+		if (auto* old = Find(entry.rel); old && old->fileTime == entry.fileTime) {
 			entry.image          = std::move(old->image);
 			entry.imageAsked     = old->imageAsked;
 			entry.portraitFailed = old->portraitFailed;
@@ -815,6 +813,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_pendingLoad = PendingLoad{ *load, Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
 		_framingHeldUntil = -1.0;
+		logger::info("Camera log: load asked for {}", *load);  // temporary
 	}
 	// No new portrait copies while a load's under way and a while after, as RaceMenu finishes it through its scripts, its hair
 	// colour and tints coming late, and at random, while a copy's load has the script engine busy
@@ -823,22 +822,30 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_holdCopiesUntil = _clock + kLoadHold;
 	}
 	if (_pendingLoad && StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change)) {
+		logger::info("Camera log: switched, loading");  // temporary
 		LoadPreset(a_movie, a_menuInstance, _pendingLoad->rel);
 		_pendingLoad.reset();
 		_framingHeldUntil = _clock + kFramingHoldMax;
 		_framingLoadedAt  = _clock;
 		_framingStillFor  = 0.0;
+		_framingRebuilt   = false;
+		auto* player      = RE::PlayerCharacter::GetSingleton();
+		_framingModel     = player ? player->Get3D(false) : nullptr;
 	}
 
-	// Let go once the new head's stopped moving, built and posed, so the framing moves onto it once, or after a while regardless
+	// Let go once the model's been rebuilt for the load and its head's held still, posed, so the framing moves onto it once, or
+	// after a while regardless. Not on stillness alone, as the head's still in the moment before the rebuild
 	if (_framingHeldUntil >= 0.0 && !_pendingLoad) {
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		auto*       model  = player ? player->Get3D(false) : nullptr;
 		const auto* head   = model ? model->GetObjectByName("NPC Head [Head]") : nullptr;
 		const auto  at     = head ? head->world.translate : RE::NiPoint3{};
+		_framingRebuilt   |= model != _framingModel || (head && at.GetDistance(_framingHeadAt) >= kFramingStillMove && _clock - _framingLoadedAt >= kFramingSettle);
 		_framingStillFor   = head && at.GetDistance(_framingHeadAt) < kFramingStillMove ? _framingStillFor + _clockStep : 0.0;
 		_framingHeadAt     = at;
-		if ((_clock - _framingLoadedAt >= kFramingSettle && _framingStillFor >= kFramingStill) || _clock >= _framingHeldUntil) {
+		const double since = _clock - _framingLoadedAt;
+		if (((_framingRebuilt || since >= kFramingNoRebuild) && since >= kFramingSettle && _framingStillFor >= kFramingStill) || _clock >= _framingHeldUntil) {
+			logger::info("Camera log: letting go {:.2f}s after the load, rebuilt {}", since, _framingRebuilt);  // temporary
 			RaceCamera::GetSingleton()->HoldFraming(false);
 			_framingHeldUntil = -1.0;
 		}
@@ -1355,6 +1362,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 			request.model         = face;
 			request.path          = entry->portrait.c_str();
 			request.pixels        = kPortraitSize;
+			request.frameFace     = true;  // one size, whatever hangs off the head
 			request.faceTint      = tint.layers.data();
 			request.faceTintCount = static_cast<std::uint32_t>(tint.layers.size());
 			request.userdata      = reinterpret_cast<void*>(static_cast<std::uintptr_t>(a_copy.job.load()));
@@ -1467,6 +1475,7 @@ void RacePresets::DrawCards(float a_height)
 			desc.selected  = entry.rel == _selected;
 			desc.showStar  = true;
 			desc.favourite = _favourites.contains(Lower(entry.rel));
+			desc.tooltipPicture = std::round(kPortraitSize * FUCK::GetResolutionScale());  // shown large over its tooltip
 
 			const auto r = FUCK::Card(desc);
 			if (r.favouriteAsked)
@@ -1483,7 +1492,8 @@ void RacePresets::DrawCards(float a_height)
 			}
 
 			if (r.hovered && !r.favouriteAsked) {
-				std::string tip = entry.rel;
+				// Its path without the extension, as every preset here is a .jslot
+				std::string tip = fs::path(entry.rel).replace_extension().string();
 				if (!entry.races.empty() || entry.sex >= 0) {
 					tip += "\n";
 					if (!entry.races.empty() && entry.races.front()->GetFullName())

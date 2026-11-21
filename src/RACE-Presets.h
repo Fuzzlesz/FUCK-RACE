@@ -25,10 +25,11 @@ public:
 private:
 	struct Entry
 	{
-		std::string rel;       // from the presets folder, e.g. "Nord\\Female\\Nord_Female_01.jslot"
-		std::string name;      // the file's name without .jslot
-		std::string folder;    // rel's folder, "" at the top
-		std::string portrait;  // where its portrait is, or would be
+		std::string rel;            // from the presets folder, e.g. "Nord\\Female\\Nord_Female_01.jslot"
+		std::string name;           // the file's name without .jslot
+		std::string folder;         // rel's folder, "" at the top
+		std::string portrait;       // where its portrait is, or would be
+		std::int64_t fileTime = 0;  // when the preset last changed, so a portrait older than it is made again
 		bool        hasPortrait = false;
 		bool        portraitFailed = false;
 
@@ -80,8 +81,8 @@ private:
 		std::string                           rel;
 		RE::NiPointer<RE::TESObjectREFR>      ref;
 		RE::BGSColorForm*                     hair = nullptr;    // its own, as RaceMenu's load writes the preset's into it
-		double                                since     = 0.0;   // on the portraits' clock
-		double                                enableAt  = -1.0;  // when it's enabled once dressed, -1 not set yet
+		double                                since    = 0.0;    // on the portraits' clock
+		double                                enableAt = -1.0;   // when it's enabled once dressed, -1 not set yet
 		int                                   rebuilds = 0;      // times its head came out as the player's and was built again
 		std::atomic<std::uint32_t>            job{ 0 };          // which preset the answers below are for
 		std::atomic<int>                      dressed{ 0 };      // 0 waiting, 1 yes, -1 no
@@ -164,6 +165,8 @@ private:
 	double                     _framingLoadedAt  = 0.0;
 	double                     _framingStillFor  = 0.0;   // how long the head's been still since the load
 	RE::NiPoint3               _framingHeadAt;
+	RE::NiAVObject*            _framingModel   = nullptr;  // the model at the load, compared only, to see it rebuilt
+	bool                       _framingRebuilt = false;
 	bool  _wasOpen       = false;
 	bool  _autoTried     = false;  // once per visit, so failures can't start it again and again
 	int   _lastMode      = -1;
