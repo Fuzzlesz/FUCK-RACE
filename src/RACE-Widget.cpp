@@ -30,6 +30,14 @@ namespace
 		return modeSelect.GetDisplayInfo(&dinfo) &&
 		       dinfo.IsFlagSet(RE::GFxValue::DisplayInfo::Flag::kAlpha) && dinfo.GetAlpha() < 50.0;
 	}
+
+	// RaceMenu's part picker, opened with E over a part's slider in newer RaceMenus, and missing from older ones
+	bool IsPartsPanelOpen(const RE::GFxValue& a_menuInstance)
+	{
+		RE::GFxValue panel, visible;
+		return a_menuInstance.GetMember("partsPanel", &panel) && panel.IsDisplayObject() && panel.GetMember("_visible", &visible) &&
+		       visible.IsBool() && visible.GetBool();
+	}
 }
 
 void RaceWidget::Initialize()
@@ -419,7 +427,8 @@ void RaceWidget::Draw()
 	// Stay up for our picker while RaceMenu's colour field fades modeSelect out
 	bool showColor = RaceColorPicker::GetSingleton()->IsFieldOpen();
 
-	_isMenuFaded = hasMenu && !showColor && IsModeSelectFaded(menuInstance);
+	_isMenuFaded      = hasMenu && !showColor && IsModeSelectFaded(menuInstance);
+	_isPartsPanelOpen = _isMenuFaded && IsPartsPanelOpen(menuInstance);
 
 	if (currentMode != _lastMode) {
 		if (hasMenu) {

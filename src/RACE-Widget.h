@@ -30,6 +30,9 @@ public:
 	bool IsUIHidden() const { return _uiHidden; }
 	bool IsVisible() const { return !_uiHidden && !_isMenuFaded; }
 
+	// The reference images, which stay up over RaceMenu's part picker too, as a part's picked by looking at them
+	bool AreReferencesVisible() const { return !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
+
 	// Lock camera controls while the Done confirmation or name entry is up
 	bool IsCameraInputLocked() const { return _isConfirmingDone || _isNameEntry; }
 
@@ -77,6 +80,7 @@ private:
 
 	bool _uiHidden    = false;
 	bool _isMenuFaded = false;
+	bool _isPartsPanelOpen = false;  // RaceMenu's part picker, which fades the menu as its colour field does
 
 	bool              _isRaceMenuOpen      = false;
 	bool              _isFittingRoomOpen   = false;
