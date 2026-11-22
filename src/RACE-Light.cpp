@@ -65,8 +65,12 @@ void RaceLightManager::OnRaceMenuOpen()
 	}
 }
 
+// RaceMenu's script takes its light away as the menu closes, behind every other script, so it stayed lit a while after. It's put
+// out here at once, and the script's removal lands on a light already off
 void RaceLightManager::OnRaceMenuClose()
 {
+	if (auto ref = _rmLightRef.get(); ref && ref != _ownLightRef.get())
+		ref->Disable();
 	RemoveOwnLight();
 	_lightFound = false;
 	_rmLightRef.reset();
@@ -163,7 +167,8 @@ void RaceLightManager::ScanForRaceMenuLight()
 	const auto ownLight = _ownLightRef.get();
 	for (auto& item : player->GetParentCell()->GetRuntimeData().references) {
 		if (auto ref = item.get()) {
-			if (ref->GetBaseObject() == rmLightBase && !ref->IsDeleted() && ref != ownLight.get()) {
+			// Not one put out as a menu closed and not yet taken away by RaceMenu's script, should the menu open again first
+			if (ref->GetBaseObject() == rmLightBase && !ref->IsDeleted() && !ref->IsDisabled() && ref != ownLight.get()) {
 				// RaceMenu's own arrived, so it takes over from ours. It's moved to ours first, as the script places it at the player's feet and only then in front
 				if (ownLight) {
 					ref->SetPosition(ownLight->GetPosition());
