@@ -47,9 +47,10 @@ namespace
 	// RaceMenu's own folder, as its file dialog has it, from the game's folder
 	constexpr const char* kPresetsDir = "Data\\SKSE\\Plugins\\CharGen\\Presets";
 
-	constexpr int   kPortraitSize = 256;
-	constexpr float kCardSide     = 110.0f;  // at 1080p
-	constexpr int   kReadsAFrame  = 4;
+	constexpr int   kPortraitSize  = 320;
+	constexpr int   kPortraitShown = 256;     // its tooltip's width before the resolution scale, drawn finer than it's shown
+	constexpr float kCardSide      = 110.0f;  // at 1080p
+	constexpr int   kReadsAFrame   = 4;
 
 	// The copy's steps: RaceMenu's load, then its model's build. Each gives up after a while, so one bad preset can't stall the rest
 	constexpr double kStepMax      = 5.0;
@@ -414,6 +415,16 @@ namespace
 		if (!assets || !assets->tintMasks)
 			return out;
 
+		// A path as the two lists write it: slashes one way, any case, without the leading textures folder
+		const auto fold = [](std::string_view a_path) {
+			std::string out(a_path);
+			std::ranges::replace(out, '/', '\\');
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (out.starts_with("textures\\"))
+				out.erase(0, 9);
+			return out;
+		};
+
 		out.masks.reserve(a_tints.size());
 		for (const auto& tint : a_tints) {
 			const auto  slot  = static_cast<std::uint32_t>(tint.slot);
@@ -421,6 +432,12 @@ namespace
 			const char* name  = asset ? asset->texture.file.textureName.c_str() : nullptr;
 			if (!name || !*name || tint.colour[3] <= 0.0f)
 				continue;
+			// Only where the race's mask in that place is the one the preset was made with, as RaceMenu applies it. A preset made
+			// with a tint pack this load order hasn't got names masks the race doesn't have there, and the race's own in their
+			// place, a war paint, say, would be drawn on the portrait though the preset puts nothing there
+			if (!tint.mask.empty() && fold(tint.mask) != fold(name)) {
+				continue;
+			}
 			out.masks.emplace_back(name);
 
 			FUCK::ModelRenderTintLayer layer;
@@ -821,7 +838,10 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		std::scoped_lock lock(_lock);
 		_holdCopiesUntil = _clock + kLoadHold;
 	}
-	if (_pendingLoad && StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change)) {
+	// Not while a portrait copy's being dressed or built: RaceMenu's load on the player crashed in the game's race menu with one under
+	// way. New ones are held above, so those under way finish in a moment
+	const bool copyBusy = std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step != Step::kIdle && a_copy.step != Step::kDraw; });
+	if (_pendingLoad && !copyBusy && StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change)) {
 		logger::info("Camera log: switched, loading");  // temporary
 		LoadPreset(a_movie, a_menuInstance, _pendingLoad->rel);
 		_pendingLoad.reset();
@@ -1116,6 +1136,36 @@ void RacePresets::OnDrawn(std::uint32_t a_job, bool a_ok)
 	}
 }
 
+namespace
+{
+	// An empty skin of our own, which a copy wears in place of any body
+	RE::TESObjectARMO* BareSkin()
+	{
+		static RE::TESObjectARMO* bare = [] {
+			auto* armours = RE::IFormFactory::GetConcreteFormFactoryByType<RE::TESObjectARMO>();
+			return armours ? armours->Create() : nullptr;
+		}();
+		return bare;
+	}
+
+	// A copy kept in the empty skin with no outfit. A distributor (SPID) gives a new actor its skin and outfit as it's placed, after
+	// the record was emptied, e.g. Racial Skin Variance's body, and RaceMenu's work on that body's overlays crashed on a copy let go
+	// this quickly, more so where the skin's textures are missing
+	void KeepBare(RE::Actor* a_actor)
+	{
+		auto* npc  = a_actor ? a_actor->GetActorBase() : nullptr;
+		auto* bare = BareSkin();
+		if (!npc || !bare)
+			return;
+		if (npc->skin != bare) {
+			logger::info("Presets: a portrait copy was given the skin {:08X}, put back to none", npc->skin ? npc->skin->GetFormID() : 0u);
+			npc->skin = bare;
+		}
+		npc->defaultOutfit = nullptr;
+		npc->sleepOutfit   = nullptr;
+	}
+}
+
 bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 {
 	auto* player = RE::PlayerCharacter::GetSingleton();
@@ -1140,10 +1190,7 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 
 	// No body and nothing worn, only the head, which comes from its head parts: an empty skin and no outfits. A portrait doesn't
 	// show the body, and RaceMenu queues work on a body's overlays that crashes on a copy built and let go this quickly
-	static RE::TESObjectARMO* bare = [] {
-		auto* armours = RE::IFormFactory::GetConcreteFormFactoryByType<RE::TESObjectARMO>();
-		return armours ? armours->Create() : nullptr;
-	}();
+	auto* const bare = BareSkin();
 	if (bare)
 		npc->skin = bare;
 	npc->defaultOutfit = nullptr;
@@ -1182,6 +1229,7 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 	auto* actor = a_copy.ref ? a_copy.ref->As<RE::Actor>() : nullptr;
 	if (!actor)
 		return false;
+	KeepBare(actor);
 	a_copy.ref->SetPosition(player->GetPosition() - RE::NiPoint3{ 0.0f, 0.0f, kCopyDepth });
 	actor->EnableAI(false);
 	if (npc->race && actor->GetRace() != npc->race)
@@ -1317,6 +1365,8 @@ void RacePresets::StepCopy(Copy& a_copy)
 				a_copy.enableAt = _clock;
 			if (_clock < a_copy.enableAt)
 				break;
+			// Bare again before its model's built, as a distributor can have dressed it since
+			KeepBare(a_copy.ref->As<RE::Actor>());
 			a_copy.ref->Enable(false);
 			next(Step::kBuild);
 			break;
@@ -1362,6 +1412,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 			request.model         = face;
 			request.path          = entry->portrait.c_str();
 			request.pixels        = kPortraitSize;
+			request.supersample   = 3;  // finer edges on hair and brows
 			request.frameFace     = true;  // one size, whatever hangs off the head
 			request.faceTint      = tint.layers.data();
 			request.faceTintCount = static_cast<std::uint32_t>(tint.layers.size());
@@ -1475,7 +1526,7 @@ void RacePresets::DrawCards(float a_height)
 			desc.selected  = entry.rel == _selected;
 			desc.showStar  = true;
 			desc.favourite = _favourites.contains(Lower(entry.rel));
-			desc.tooltipPicture = std::round(kPortraitSize * FUCK::GetResolutionScale());  // shown large over its tooltip
+			desc.tooltipPicture = std::round(kPortraitShown * FUCK::GetResolutionScale());  // shown large over its tooltip
 
 			const auto r = FUCK::Card(desc);
 			if (r.favouriteAsked)
