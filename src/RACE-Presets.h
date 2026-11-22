@@ -117,7 +117,7 @@ private:
 
 	bool SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name);
 
-	void StartPortraits(bool a_all, bool a_remake = false);
+	void StartPortraits(bool a_remake);
 	void StepPortraits();
 	void StepCopy(Copy& a_copy);                   // with the lock held
 	void FinishCopy(Copy& a_copy, bool a_made);    // with the lock held
@@ -145,7 +145,6 @@ private:
 	// Asked for by the window, done in the movie update
 	std::optional<std::string> _loadAsk;
 	std::optional<std::string> _saveAsk;
-	bool                       _portraitsAsk = false;
 	bool                       _remakeAsk    = false;
 	bool                       _stopAsk      = false;
 	bool                       _scanAsk      = true;
@@ -168,7 +167,8 @@ private:
 	RE::NiAVObject*            _framingModel   = nullptr;  // the model at the load, compared only, to see it rebuilt
 	bool                       _framingRebuilt = false;
 	bool  _wasOpen       = false;
-	bool  _autoTried     = false;  // once per visit, so failures can't start it again and again
+	bool  _autoHeld      = false;  // stopped by hand, so the missing ones aren't started again until the list is next read
+	std::atomic<bool> _raceSexSafe{ false };  // a change of race or sex is safe here: the new game's, or with ShowRaceMenu NG
 	int   _lastMode      = -1;
 	bool  _lastReplace   = false;
 	float _footerHeight  = 0.0f;

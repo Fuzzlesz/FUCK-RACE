@@ -117,10 +117,6 @@ bool RaceWidget::DrawGeneralSettings()
 
 	if (SKEE64Compat::IsPresent()) {
 		changed |= FUCK::Checkbox("$RACE_ReplacePresets"_T, &prefs.replacePresets, true, true);
-		if (prefs.replacePresets) {
-			const char* modes[] = { "$RACE_PortraitsAsk"_T, "$RACE_PortraitsAuto"_T, "$RACE_PortraitsNever"_T };
-			changed |= FUCK::Combo("$RACE_PortraitMode"_T, &prefs.portraitMode, modes, IM_ARRAYSIZE(modes));
-		}
 	}
 
 	FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));

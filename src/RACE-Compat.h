@@ -51,6 +51,27 @@ namespace MenuStudioCompat
 	}
 }
 
+// ShowRaceMenu NG, which carries the character's skills, stats, and level over a change of race in RaceMenu, so a change of race or
+// sex is safe outside the new game's character creation. Loaded and switched on, as its own ini can turn it off
+namespace ShowRaceMenuNGCompat
+{
+	inline bool g_enabled = false;
+
+	inline bool Detect()
+	{
+		g_enabled = false;
+		if (!GetModuleHandleW(L"ShowRaceMenu-NG.dll"))
+			return false;
+		CSimpleIniA ini;
+		ini.SetUnicode();
+		const bool read = ini.LoadFile("Data\\SKSE\\Plugins\\ShowRaceMenu-NG.ini") >= 0;
+		g_enabled       = !read || ini.GetBoolValue("General", "bEnabled", true);
+		return g_enabled;
+	}
+
+	inline bool IsEnabled() { return g_enabled; }
+}
+
 namespace FittingRoomCompat
 {
 	inline bool g_present = false;

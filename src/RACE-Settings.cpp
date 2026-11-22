@@ -27,7 +27,6 @@ namespace
 		{ "ShowAdvanced",      &WidgetSettings::showAdvanced      },
 		{ "ShowFov",           &WidgetSettings::showFov           },
 		{ "ReplacePresets",    &WidgetSettings::replacePresets    },
-		{ "PortraitMode",      &WidgetSettings::portraitMode      },
 		{ "MatchRaceSex",      &WidgetSettings::matchRaceSex      },
 	} };
 }

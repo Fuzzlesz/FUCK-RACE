@@ -80,6 +80,22 @@ namespace
 
 	WidgetSettings& Prefs() { return RaceSettings::GetSingleton()->widget; }
 
+	// Whether a change of race or sex is safe in this visit. Outside the new game's character creation it leaves the character's skills,
+	// stats, and level as the old race had them, unless ShowRaceMenu NG is there to carry them over, in the pared down menu too. The
+	// new game's is the full menu while the game says it's in character creation, as Game.SetInChargen() does with saving off, a start
+	// that renames the player included
+	bool RaceSexSafe(RE::GFxValue& a_menuInstance)
+	{
+		if (ShowRaceMenuNGCompat::IsEnabled())
+			return true;
+		RE::GFxValue limited;
+		if (a_menuInstance.GetMember("bLimitedMenu", &limited) && limited.IsBool() && limited.GetBool())
+			return false;
+		constexpr std::uint8_t kChargenNoSaving = 1 << 0;  // ByCharGenFlag::kDisableSaving
+		auto*                  player           = RE::PlayerCharacter::GetSingleton();
+		return player && (static_cast<std::uint8_t>(player->GetGameStatsData().byCharGenFlag.underlying()) & kChargenNoSaving) != 0;
+	}
+
 	double Since(std::chrono::steady_clock::time_point a_time)
 	{
 		return std::chrono::duration<double>(std::chrono::steady_clock::now() - a_time).count();
@@ -789,10 +805,13 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 	const bool open = IsWindowOpen();
 	if (open && !_wasOpen) {
-		_scanAsk   = true;
-		_autoTried = false;
+		_scanAsk  = true;
+		_autoHeld = false;
 	}
 	_wasOpen = open;
+
+	// Read each update, as the game turns its character creation off on its own time
+	_raceSexSafe = RaceSexSafe(a_menuInstance);
 
 	// Made on whichever tab, as nothing on screen changes
 	StepPortraits();
@@ -811,23 +830,23 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 	bool                       scan = false;
 	std::optional<std::string> load, save;
-	bool                       portraits = false;
-	bool                       remake    = false;
+	bool                       remake = false;
 	{
 		std::scoped_lock lock(_lock);
 		scan      = std::exchange(_scanAsk, false);
 		load      = std::exchange(_loadAsk, std::nullopt);
 		save      = std::exchange(_saveAsk, std::nullopt);
-		portraits = std::exchange(_portraitsAsk, false);
 		remake    = std::exchange(_remakeAsk, false);
 	}
 
-	if (scan)
+	if (scan) {
 		Scan();
+		_autoHeld = false;
+	}
 
 	// The framing held from the ask until the new head's built, so the switch and the load show as one move of the camera
 	if (load) {
-		_pendingLoad = PendingLoad{ *load, Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
+		_pendingLoad = PendingLoad{ *load, _raceSexSafe && Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
 		_framingHeldUntil = -1.0;
 		logger::info("Camera log: load asked for {}", *load);  // temporary
@@ -871,16 +890,20 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		}
 	}
 
-	if (save && SavePreset(a_movie, *save))
+	// A new preset, or one saved over, gets its portrait made like any missing one
+	if (save && SavePreset(a_movie, *save)) {
 		Scan();
+		_autoHeld = false;
+	}
 
 	ReadSome(a_movie, kReadsAFrame);
 
+	// Missing portraits made as they're found, on opening and as presets are added. One that couldn't be made isn't missing, so a
+	// failure can't start it over and over; Remake tries those again
 	if (remake) {
-		StartPortraits(true, true);
-	} else if (portraits || (Prefs().portraitMode == 1 && !_autoTried && [&] { std::scoped_lock lock(_lock); return CountMissingPortraits() > 0; }())) {
-		_autoTried = true;
-		StartPortraits(portraits);
+		StartPortraits(true);
+	} else if (!_autoHeld && [&] { std::scoped_lock lock(_lock); return !_portraits.running && CountMissingPortraits() > 0; }()) {
+		StartPortraits(false);
 	}
 }
 
@@ -1255,14 +1278,14 @@ void RacePresets::StopPortraits()
 	_portraits = {};
 }
 
-void RacePresets::StartPortraits(bool a_all, bool a_remake)
+void RacePresets::StartPortraits(bool a_remake)
 {
 	// One run at a time, as the copies are shared
 	std::scoped_lock lock(_lock);
 	if (_portraits.running)
 		return;
 	for (const auto& entry : _entries) {
-		if (a_remake || (a_all ? !entry.hasPortrait : (!entry.hasPortrait && !entry.portraitFailed)))
+		if (a_remake || (!entry.hasPortrait && !entry.portraitFailed))
 			_portraits.queue.push_back(entry.rel);
 	}
 	if (_portraits.queue.empty())
@@ -1299,8 +1322,10 @@ void RacePresets::StepPortraits()
 	_clock += _clockStep;
 	_clockAt = now;
 
-	if (std::exchange(_stopAsk, false) && _portraits.running)
+	if (std::exchange(_stopAsk, false) && _portraits.running) {
 		StopPortraits();
+		_autoHeld = true;
+	}
 	if (!_portraits.running)
 		return;
 
@@ -1597,18 +1622,21 @@ void RacePresets::DrawFooter()
 		FUCK::TextUnformatted(" ");
 	}
 
-	// Switching to the preset's race and sex first, as RaceMenu loads a preset onto whoever's in front of it
-	if (FUCK::Checkbox("$RACE_PresetMatchBody"_T, &prefs.matchRaceSex, false, false))
-		RaceSettings::GetSingleton()->Save();
-	if (FUCK::IsItemHovered())
-		FUCK::SetTooltip("$RACE_PresetMatchBodyTip"_T);
+	// Switching to the preset's race and sex first, as RaceMenu loads a preset onto whoever's in front of it. Only where that's safe,
+	// else the setting's kept for when it is, and loads leave race and sex alone
+	if (_raceSexSafe) {
+		if (FUCK::Checkbox("$RACE_PresetMatchBody"_T, &prefs.matchRaceSex, false, false))
+			RaceSettings::GetSingleton()->Save();
+		if (FUCK::IsItemHovered())
+			FUCK::SetTooltip("$RACE_PresetMatchBodyTip"_T);
+	}
 
 	FUCK::BeginDisabled(!selected);
 	if (FUCK::Button("$RACE_PresetLoad"_T) && selected)
 		_loadAsk = selected->rel;
 	FUCK::EndDisabled();
 
-	// Portraits: made, being made, or a button to make them
+	// Portraits: being made, or a button to make them all again
 	FUCK::SameLine();
 	if (making) {
 		const auto done = _portraits.total - _portraits.queue.size();
@@ -1618,17 +1646,7 @@ void RacePresets::DrawFooter()
 		if (FUCK::Button("$RACE_PortraitsStop"_T))
 			_stopAsk = true;
 	} else if (!_entries.empty()) {
-		// The missing ones offered rather than started, unless asked for, as making many takes a while
-		const auto missing = CountMissingPortraits();
-		if (missing > 0) {
-			if (FUCK::Button("$RACE_PortraitsMake"_T))
-				_portraitsAsk = true;
-			if (FUCK::IsItemHovered())
-				FUCK::SetTooltip(std::format("{} {}", missing, "$RACE_PortraitsMissing"_T).c_str());
-			FUCK::SameLine();
-		}
-
-		// All of them again, e.g. after a change to how they're drawn
+		// All of them again, e.g. after installing mods that change how characters look
 		if (FUCK::Button("$RACE_PortraitsRemake"_T))
 			_remakeAsk = true;
 	}

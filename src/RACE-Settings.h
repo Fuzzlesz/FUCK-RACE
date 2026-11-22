@@ -14,8 +14,7 @@ struct WidgetSettings
 
 	// The presets browser, in place of RaceMenu's own panel
 	bool  replacePresets = true;
-	int   portraitMode   = 0;     // missing portraits: 0 offers to make them, 1 makes them on opening, 2 leaves them
-	bool  matchRaceSex   = true;  // switch to the preset's race and sex before loading it
+	bool  matchRaceSex   = true;  // switch to the preset's race and sex before loading it, where that's safe
 };
 
 struct ColorSettings
