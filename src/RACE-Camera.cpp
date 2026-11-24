@@ -182,10 +182,16 @@ bool RaceCamera::GetFramingRect(FUCK::CameraScreenRect& a_out) const
 void RaceCamera::Revert()
 {
 	// The camera's held where it is behind the system menu, as Update stops applying it, so it doesn't drop back to RaceMenu's view
-	if (RaceWidget::GetSingleton()->IsJournalOpen())
+	auto widget = RaceWidget::GetSingleton();
+	if (!widget->IsRaceMenuOpen() || widget->IsJournalOpen())
 		return;
 
 	BeginSessionIfNeeded();
+	RestoreNativeView();
+}
+
+void RaceCamera::RestoreNativeView()
+{
 
 	// Check the composed view before FUCK takes off its offsets. A newer engine write takes precedence over the saved native value
 	auto* camera = RE::PlayerCamera::GetSingleton();
@@ -513,7 +519,7 @@ void RaceCamera::RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root)
 void RaceCamera::Update(float a_interval)
 {
 	auto widget = RaceWidget::GetSingleton();
-	if (widget->IsJournalOpen() || widget->IsFittingRoomOpen()) {
+	if (!widget->IsRaceMenuOpen() || widget->IsJournalOpen() || widget->IsFittingRoomOpen()) {
 		return;
 	}
 
@@ -717,6 +723,7 @@ void RaceCamera::ResetOffsets()
 
 void RaceCamera::EndSession()
 {
+	RestoreNativeView();
 	FUCK::EndCameraSession(this);
 	_isTakenOver = false;
 	_faceWanted  = false;

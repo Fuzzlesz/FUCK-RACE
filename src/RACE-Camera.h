@@ -39,6 +39,7 @@ private:
 	void OnCameraTakenOver() override { _isTakenOver = true; }
 
 	void BeginSessionIfNeeded();
+	void RestoreNativeView();
 	void ApplyRaceMenuCamera();
 	bool WideScreenPos(const RE::NiNode& a_root, const RE::NiPoint3& a_raceMenuPos, RE::NiPoint3& a_out);
 	void ApplyFaceFraming();

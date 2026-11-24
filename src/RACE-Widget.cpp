@@ -71,6 +71,7 @@ void RaceWidget::Initialize()
 					}
 				}
 			} else {
+				RaceCamera::GetSingleton()->EndSession();
 				widget->_cachedRaceMenuMovie = nullptr;
 				widget->_currentMode         = -1;
 				widget->_mirrorAsk           = false;
@@ -365,8 +366,6 @@ bool RaceWidget::IsOpen() const
 		if (animManager->IsFrozen()) {
 			animManager->SetPlayerFrozen(false);
 		}
-
-		RaceCamera::GetSingleton()->EndSession();
 
 		RaceEquipManager::GetSingleton()->RestoreEquipped();
 		RaceEquipManager::GetSingleton()->Clear();
