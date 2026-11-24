@@ -6,6 +6,7 @@ set(sources ${sources}
 	src/RACE-Equip.cpp
 	src/RACE-Hooks.cpp
 	src/RACE-Light.cpp
+	src/RACE-PartPicker.cpp
 	src/RACE-Presets.cpp
 	src/RACE-Reference.cpp
 	src/RACE-Settings.cpp

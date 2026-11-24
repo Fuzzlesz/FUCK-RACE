@@ -2,6 +2,7 @@ set(headers ${headers}
 	src/API/FUCK_API.h
 	src/API/FUCK_Camera.h
 	src/API/FUCK_ColorPalette.h
+	src/API/FUCK_ModelRender.h
 	src/API/IconsFontAwesome6.h
 	src/API/IconsGameIcons.h
 	src/FUCK_Register.h
@@ -14,6 +15,7 @@ set(headers ${headers}
 	src/RACE-Hooks.h
 	src/RACE-Inputs.h
 	src/RACE-Light.h
+	src/RACE-PartPicker.h
 	src/RACE-Presets.h
 	src/RACE-Reference.h
 	src/RACE-Settings.h

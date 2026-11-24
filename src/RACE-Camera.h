@@ -11,6 +11,7 @@ public:
 	// Around RaceMenu's movie update, which moves its camera
 	void Revert();
 	void Update(float a_interval);
+	void RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root);
 
 	void EndSession();
 	void ResetOffsets();
@@ -20,8 +21,6 @@ public:
 
 	float GetCameraRate() const { return _cameraRate; }
 	bool  GetCurrentFov(float& a_horizontal, float& a_vertical) const { return FUCK::GetCameraFov(a_horizontal, a_vertical); }
-
-	bool IsMouseOverWireframe() const;
 
 	// Where RaceMenu's slider list ends on screen, as last seen there, for framing and the presets panel's width
 	float GetSliderPanelEdge() const;
@@ -36,16 +35,17 @@ public:
 private:
 	// ICameraClient
 	void OnCameraUpdate(FUCK::CameraControlState& a_state, float a_interval) override;
-	bool IsCameraScrollBlocked() override { return IsMouseOverWireframe(); }
+	bool IsCameraScrollBlocked() override { return _wireframeLock.load(); }
 	void OnCameraTakenOver() override { _isTakenOver = true; }
 
 	void BeginSessionIfNeeded();
-	void ApplyWideScreen();
+	void ApplyRaceMenuCamera();
 	bool WideScreenPos(const RE::NiNode& a_root, const RE::NiPoint3& a_raceMenuPos, RE::NiPoint3& a_out);
 	void ApplyFaceFraming();
 	void SyncQuickZoomButton();
 	bool GetFramingRect(FUCK::CameraScreenRect& a_out) const;
 
+	bool IsMouseOverWireframe() const;
 	void UpdateWireframeLock();
 	void SyncCameraTab();
 	void DriveCameraTab();
@@ -54,16 +54,61 @@ private:
 	float _cameraRate      = 5.0f;
 	bool  _wasRateUp       = false;
 	bool  _wasRateDown     = false;
-	bool  _wireframeLock   = false;
+	std::atomic<bool> _wireframeLock{ false };
+	bool _wireframeDragging = false;
+	bool _wireframeReleased = false;
+	bool  _panelLock       = false;  // over the Presets panel or the part picker, or a menu of theirs, and through a press begun there
 	bool  _isTakenOver     = false;  // another plugin took the camera, so don't take it back until RaceMenu reopens
 	bool  _wasFramed       = false;
 
-	// Wider than 16:9: RaceMenu's camera as RaceMenu placed it, and as moved back to the 16:9 distance (see ApplyWideScreen)
-	RE::NiPoint3 _wideRaceMenuPos;
-	RE::NiPoint3 _wideShownPos;
-	RE::NiPoint3 _wideCachedRaceMenuPos;
+	struct MenuView
+	{
+		RE::NiPoint3 position;
+		RE::NiMatrix3 rotation;
+	};
+
+	// Restore the native transform before the next movie update
+	MenuView _nativeCameraView;
+	MenuView _shownCameraView;
+	bool     _cameraCorrected = false;
+
+	// RaceSexCamera can write after the movie and the framework have settled on a view
+	std::optional<MenuView> _composedSliderView;
+	std::optional<RE::NiPoint3> _lateNativePosition;
+	std::optional<RE::NiMatrix3> _lateNativeRotation;
+
+	struct SliderView
+	{
+		MenuView view;
+		std::optional<float> headHeight;
+		const RE::BSFaceGenNiNode* face;  // identity only, to tell the old model from its replacement
+	};
+
+	// A sex change keeps the old view, with a one-time height correction after the new head is ready
+	const RE::TESRace* _cameraRace = nullptr;
+	bool _cameraFemale = false;
+	bool _sliderOriginFemale = false;
+	std::optional<SliderView> _lastSliderView;
+	std::optional<SliderView> _sliderOrigin;
+	std::optional<MenuView> _sexSliderCameraView;
+	struct RaceViewHandoff
+	{
+		MenuView from;
+		MenuView previousNative;
+		MenuView lastNative;
+		std::chrono::steady_clock::time_point startedAt;
+		std::chrono::steady_clock::time_point stillAt;
+		std::optional<std::chrono::steady_clock::time_point> easeAt;
+	};
+	std::optional<RaceViewHandoff> _raceViewHandoff;
+	std::optional<MenuView> _lastNativeSliderView;
+	std::chrono::steady_clock::time_point _sliderSexChangedAt;
+	std::chrono::steady_clock::time_point _sliderHeadStillAt;
+	std::optional<float> _sliderHeadHeight;
+
+	// Wider than 16:9: reuse the correction while the base camera stays put
+	MenuView _wideCachedBase;
 	RE::NiPoint3 _wideCachedPos;
-	bool         _wideShown  = false;
 	bool         _wideCached = false;
 	RE::NiPoint3 _wideStep;             // the last good step back from RaceMenu's camera
 	bool         _wideHasStep = false;

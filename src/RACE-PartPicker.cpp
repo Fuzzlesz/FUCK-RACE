@@ -1,0 +1,1187 @@
+#include "RACE-PartPicker.h"
+
+#include "API/IconsFontAwesome6.h"
+
+#include "RACE-ColorPicker.h"
+#include "RACE-Inputs.h"
+#include "RACE-Widget.h"
+
+namespace
+{
+	constexpr double kEntrySlider = 2.0;    // RaceMenuDefines ENTRY_TYPE_SLIDER
+	constexpr double kTintHair    = 128.0;  // RaceMenuDefines TINT_TYPE_HAIR
+
+	// In seconds
+	constexpr double kPreviewGap   = 0.12;              // between previews, so holding a direction doesn't rebuild the head every frame
+	constexpr double kSettle       = 0.25;              // after opening before a press counts, as the one that opened it may still be down
+	// Give the picker's quick fade 150 ms before ShowRacePanel brings RaceMenu's panel back. Allow another 600 ms before measuring it
+	constexpr double kPickerOut    = 0.15;
+	constexpr double kPanelReturns = kPickerOut + 0.6;
+
+	std::string Lower(std::string a_text)
+	{
+		std::ranges::transform(a_text, a_text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return a_text;
+	}
+
+	bool CallGame(RE::GFxMovieView* a_movie, const std::string& a_method, std::initializer_list<double> a_params)
+	{
+		RE::GFxValue delegate;
+		if (!a_movie || !a_movie->GetVariable(&delegate, "_global.gfx.io.GameDelegate") || !delegate.IsObject())
+			return false;
+
+		RE::GFxValue args[2];
+		a_movie->CreateString(&args[0], a_method.c_str());
+		a_movie->CreateArray(&args[1]);
+		for (const double param : a_params)
+			args[1].PushBack(RE::GFxValue(param));
+		return delegate.Invoke("call", nullptr, args, 2);
+	}
+
+	constexpr const char* kHiddenClips[] = { "racePanel", "bottomBar", "modeSelect" };
+
+	// Re-hide RaceMenu's clips after each movie update while the picker is open. A later Scaleform fade can set _visible again
+	void HoldRaceMenuPanelsHidden(RE::GFxValue& a_menuInstance)
+	{
+		for (const char* name : kHiddenClips) {
+			RE::GFxValue clip, visible;
+			if (a_menuInstance.GetMember(name, &clip) && clip.IsDisplayObject() && clip.GetMember("_visible", &visible) && visible.IsBool() &&
+				visible.GetBool()) {
+				clip.SetMember("_visible", RE::GFxValue(false));
+				clip.SetMember("_alpha", RE::GFxValue(0.0));
+			}
+		}
+
+		// Use itemDescriptor.toggle(false) to stop the part-name fade as RaceMenu normally does. The list can still name the old
+		// slider value while the picker previews a different part
+		RE::GFxValue descriptor, visible;
+		if (a_menuInstance.GetMember("itemDescriptor", &descriptor) && descriptor.IsDisplayObject() && descriptor.GetMember("_visible", &visible) &&
+			visible.IsBool() && visible.GetBool()) {
+			RE::GFxValue off(false);
+			if (!descriptor.Invoke("toggle", nullptr, &off, 1))
+				descriptor.SetMember("_visible", off);
+		}
+	}
+
+	// Use RaceMenu's ShowRacePanel, ShowBottomBar and ShowModeSwitcher to keep Scaleform's input state in step.
+	// When hiding, stop their tweens so the clips go away immediately
+	void ShowRaceMenuPanels(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, bool a_show)
+	{
+		RE::GFxValue show(a_show);
+		a_menuInstance.Invoke("ShowRacePanel", nullptr, &show, 1);
+		a_menuInstance.Invoke("ShowBottomBar", nullptr, &show, 1);
+		a_menuInstance.Invoke("ShowModeSwitcher", nullptr, &show, 1);
+		if (a_show)
+			return;
+
+		RE::GFxValue tweens;
+		const bool   haveTweens = a_movie && a_movie->GetVariable(&tweens, "_global.com.greensock.TweenLite") && tweens.IsObject();
+		for (const char* name : kHiddenClips) {
+			RE::GFxValue clip;
+			if (haveTweens && a_menuInstance.GetMember(name, &clip) && clip.IsDisplayObject())
+				tweens.Invoke("killTweensOf", nullptr, &clip, 1);
+		}
+		HoldRaceMenuPanelsHidden(a_menuInstance);
+	}
+
+	// The game's race menu, as SKSE lays it out, the same on 1.5.97 and later: seven head part lists, one per kind (hairline, head,
+	// eyes, hair, beard, scars, brows), which the vanilla sliders step through, then each race's sliders for each sex
+	struct MenuSlider
+	{
+		float         min;
+		float         max;
+		float         value;
+		float         interval;
+		std::uint32_t filterFlag;
+		std::uint32_t type;  // 0 a head part, chosen from headParts[index]
+		const char*   name;
+		char          callback[260];
+		std::uint32_t index;
+		std::uint32_t id;
+		std::uint32_t unk12C;
+		std::uint32_t unk130;
+		std::uint8_t  unk134;
+		std::uint8_t  pad135[3];
+	};
+	static_assert(sizeof(MenuSlider) == 0x138);
+	static_assert(offsetof(MenuSlider, index) == 0x124);
+
+	struct RaceSliders
+	{
+		RE::TESRace*             race;
+		RE::BSTArray<MenuSlider> sliders;
+		std::uint32_t            unk20;
+		std::uint32_t            pad24;
+	};
+	static_assert(sizeof(RaceSliders) == 0x28);
+
+	constexpr std::uint32_t  kHeadPartLists  = 7;      // the game's kinds of head part, each with a list
+	constexpr std::uint32_t  kKindHair       = 3;
+	constexpr std::uint32_t  kKindBeard      = 4;
+	constexpr std::uint32_t  kKindBrows      = 6;
+	constexpr std::ptrdiff_t kSliderDataAt   = 0x100;  // from the menu's own data, 0x140 in the menu
+	constexpr std::ptrdiff_t kRaceIndexAt    = 0x148;  // 0x188 in the menu
+	constexpr std::uint32_t  kTypeHeadPart   = 0;
+	constexpr std::uint32_t  kSaneListLength = 0x10000;
+
+	// The menu's own data, where the head part lists start
+	std::byte* MenuData(RE::RaceSexMenu* a_menu) { return &REL::RelocateMember<std::byte>(a_menu, 0x40, 0x50); }
+
+	// The game's slider behind a slider ID, for the player's sex and race
+	const MenuSlider* GameSlider(RE::RaceSexMenu* a_menu, double a_sliderID)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* npc    = player ? player->GetActorBase() : nullptr;
+		if (!a_menu || !npc || a_sliderID < 0.0)
+			return nullptr;
+
+		auto*       data       = MenuData(a_menu);
+		auto*       sliderData = reinterpret_cast<RE::BSTArray<RaceSliders>*>(data + kSliderDataAt);
+		const auto  raceIndex  = *reinterpret_cast<const std::uint32_t*>(data + kRaceIndexAt);
+		const auto  sliderID   = static_cast<std::uint32_t>(a_sliderID);
+		const auto& races      = sliderData[npc->IsFemale() ? 1 : 0];
+		if (races.size() > kSaneListLength || raceIndex >= races.size())
+			return nullptr;
+		const auto& sliders = races[raceIndex].sliders;
+		if (sliders.size() > kSaneListLength || sliderID >= sliders.size())
+			return nullptr;
+		return &sliders[sliderID];
+	}
+
+	// The list a slider steps through, and which kind it is, or none when it isn't one of the vanilla head part sliders
+	const RE::BSTArray<RE::BGSHeadPart*>* PartList(RE::RaceSexMenu* a_menu, double a_sliderID, std::uint32_t* a_kind = nullptr)
+	{
+		const auto* slider = GameSlider(a_menu, a_sliderID);
+		if (!slider || slider->type != kTypeHeadPart || slider->index >= kHeadPartLists)
+			return nullptr;
+
+		const auto* list = &reinterpret_cast<RE::BSTArray<RE::BGSHeadPart*>*>(MenuData(a_menu))[slider->index];
+		if (list->empty() || list->size() > kSaneListLength)
+			return nullptr;
+		if (a_kind)
+			*a_kind = slider->index;
+		return list;
+	}
+
+	// Older RaceMenu builds expose sliders such as Face Part and Mouth Part among their morph sliders.
+	// GetSliderData resolves parts starting at step 1. Step 0 is the race's default
+	struct RaceMenuParts
+	{
+		std::vector<std::pair<std::uint32_t, RE::BGSHeadPart*>> parts;  // original slider step, even when a lookup fails
+		RE::BGSHeadPart* defaultPart = nullptr;                       // slider value 0
+	};
+
+	constexpr std::uint32_t kRaceMenuSliderOffset = 200;  // its morph sliders' indices start here
+	constexpr double        kRaceMenuPartSlider   = 2.0;  // GetSliderData's subType for a head part slider
+
+	// RaceMenu's part at a step of one of its sliders, or none
+	RE::BGSHeadPart* RaceMenuPartAt(RE::GFxValue& a_charGen, double a_sliderID, double a_step)
+	{
+		RE::GFxValue args[2]{ RE::GFxValue(a_sliderID), RE::GFxValue(a_step) }, data, subType, formId;
+		if (!a_charGen.Invoke("GetSliderData", &data, args, 2) || !data.IsObject() || !data.GetMember("subType", &subType) || !subType.IsNumber() ||
+			subType.GetNumber() != kRaceMenuPartSlider || !data.GetMember("formId", &formId) || !formId.IsNumber())
+			return nullptr;
+		return RE::TESForm::LookupByID<RE::BGSHeadPart>(static_cast<RE::FormID>(formId.GetNumber()));
+	}
+
+	// In probe mode, use step 1 to identify a supported slider without reading the whole list
+	std::optional<RaceMenuParts> RaceMenuPartList(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, double a_sliderID, bool a_probe = false)
+	{
+		const auto*  slider = GameSlider(a_menu, a_sliderID);
+		RE::GFxValue charGen;
+		if (!slider || !a_movie || slider->index < kRaceMenuSliderOffset || slider->interval != 1.0f || slider->min != 0.0f || slider->max < 1.0f ||
+			slider->max > static_cast<float>(kSaneListLength) || !a_movie->GetVariable(&charGen, "_global.skse.plugins.CharGen") || !charGen.IsObject() ||
+			!charGen.HasMember("GetSliderData"))
+			return std::nullopt;
+
+		RaceMenuParts result;
+		auto*         first = RaceMenuPartAt(charGen, a_sliderID, 1.0);
+		if (!first)
+			return std::nullopt;
+		if (a_probe)
+			return result;
+
+		const auto steps = static_cast<std::uint32_t>(slider->max);
+		result.parts.reserve(steps);
+		result.parts.emplace_back(1, first);
+		for (std::uint32_t step = 2; step <= steps; ++step) {
+			if (auto* part = RaceMenuPartAt(charGen, a_sliderID, step))
+				result.parts.emplace_back(step, part);
+		}
+
+		// Step 0, the default, which GetSliderData doesn't name: the race's own part of the type, or for a type the game doesn't have,
+		// the playable part of it without a model, as RaceMenu takes them
+		const auto type   = static_cast<std::uint32_t>(first->type.get());
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		auto*      npc    = player ? player->GetActorBase() : nullptr;
+		auto*      race   = player ? player->GetRace() : nullptr;
+		if (npc && race && type < kHeadPartLists) {
+			if (auto* face = race->faceRelatedData[npc->IsFemale() ? RE::SEXES::kFemale : RE::SEXES::kMale]; face && face->headParts) {
+				for (auto* part : *face->headParts) {
+					if (part && static_cast<std::uint32_t>(part->type.get()) == type)
+						result.defaultPart = part;
+				}
+			}
+		} else if (npc && race) {
+			using Flag        = RE::BGSHeadPart::Flag;
+			const bool female = npc->IsFemale();
+			for (auto* part : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::BGSHeadPart>()) {
+				const char* model = part ? part->GetModel() : nullptr;
+				if (part && static_cast<std::uint32_t>(part->type.get()) == type && (!model || !*model) && part->flags.all(Flag::kPlayable) &&
+					!part->flags.any(Flag::kIsExtraPart) && part->flags.all(female ? Flag::kFemale : Flag::kMale) && part->validRaces &&
+					part->validRaces->HasForm(race))
+					result.defaultPart = part;
+			}
+		}
+		return result;
+	}
+
+	bool IsSliderEntry(RE::GFxValue& a_entry, double* a_sliderID = nullptr)
+	{
+		RE::GFxValue type, sliderID;
+		if (!a_entry.IsObject() || !a_entry.GetMember("type", &type) || !type.IsNumber() || type.GetNumber() != kEntrySlider ||
+			!a_entry.GetMember("sliderID", &sliderID) || !sliderID.IsNumber())
+			return false;
+		if (a_sliderID)
+			*a_sliderID = sliderID.GetNumber();
+		return true;
+	}
+
+	// Put RaceMenu's "$Key" labels through a hidden Scaleform text field so the game translates them as it does for the slider list.
+	// FUCK's translator holds its plugins' keys
+	std::string TranslateLabel(RE::GFxMovieView* a_movie, const std::string& a_text)
+	{
+		if (!a_movie || !a_text.starts_with('$'))
+			return a_text;
+
+		RE::GFxValue field;
+		if (!a_movie->GetVariable(&field, "_root.FUCK_RACE_translate") || !field.IsDisplayObject()) {
+			RE::GFxValue root, depth;
+			if (!a_movie->GetVariable(&root, "_root") || !root.IsDisplayObject() || !root.Invoke("getNextHighestDepth", &depth, nullptr, 0))
+				return a_text;
+			RE::GFxValue args[6];
+			a_movie->CreateString(&args[0], "FUCK_RACE_translate");
+			args[1] = depth;
+			args[2] = RE::GFxValue(0.0);
+			args[3] = RE::GFxValue(0.0);
+			args[4] = RE::GFxValue(1.0);
+			args[5] = RE::GFxValue(1.0);
+			if (!root.Invoke("createTextField", &field, args, 6) || !field.IsDisplayObject())
+				return a_text;
+			field.SetMember("_visible", RE::GFxValue(false));
+		}
+
+		RE::GFxValue text;
+		a_movie->CreateString(&text, a_text.c_str());
+		field.SetMember("text", text);
+		RE::GFxValue translated;
+		return field.GetMember("text", &translated) && translated.IsString() && *translated.GetString() ? translated.GetString() : a_text;
+	}
+
+	// A part's name without the markup RaceMenu dresses it in, such as the plugin it adds in small coloured text beside names that
+	// repeat, which the picker's tooltip has already
+	std::string PlainName(std::string a_name)
+	{
+		if (const auto tag = a_name.find('<'); tag != std::string::npos)
+			a_name.erase(tag);
+		constexpr std::pair<const char*, const char*> kEntities[] = { { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&apos;", "'" }, { "&amp;", "&" } };
+		for (const auto& [from, to] : kEntities) {
+			for (auto at = a_name.find(from); at != std::string::npos; at = a_name.find(from, at + 1))
+				a_name.replace(at, std::strlen(from), to);
+		}
+		while (!a_name.empty() && std::isspace(static_cast<unsigned char>(a_name.back())))
+			a_name.pop_back();
+		return a_name;
+	}
+
+	// What the game has for a slider the picker couldn't list, for the log
+	std::string DescribeSlider(RE::RaceSexMenu* a_menu, double a_sliderID)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* npc    = player ? player->GetActorBase() : nullptr;
+		if (!a_menu || !npc || a_sliderID < 0.0)
+			return "no menu";
+
+		auto*       data       = MenuData(a_menu);
+		auto*       sliderData = reinterpret_cast<RE::BSTArray<RaceSliders>*>(data + kSliderDataAt);
+		const auto  raceIndex  = *reinterpret_cast<const std::uint32_t*>(data + kRaceIndexAt);
+		const auto  sliderID   = static_cast<std::uint32_t>(a_sliderID);
+		const auto& races      = sliderData[npc->IsFemale() ? 1 : 0];
+		if (races.size() > kSaneListLength || raceIndex >= races.size())
+			return std::format("race {} of {}", raceIndex, races.size());
+		const auto& sliders = races[raceIndex].sliders;
+		if (sliders.size() > kSaneListLength || sliderID >= sliders.size())
+			return std::format("slider {} of {}", sliderID, sliders.size());
+		const auto& slider = sliders[sliderID];
+		return std::format("game slider '{}' type {} index {} callback '{}' range {}-{} step {}", slider.name ? slider.name : "", slider.type, slider.index,
+			std::string_view(slider.callback, strnlen(slider.callback, sizeof(slider.callback))), slider.min, slider.max, slider.interval);
+	}
+
+	// One with a colour opens RaceMenu's colour field from the same press, so the picker leaves it be
+	bool HasColor(RE::GFxValue& a_entry)
+	{
+		RE::GFxValue colored;
+		return a_entry.HasMember("isColorEnabled") && a_entry.Invoke("isColorEnabled", &colored, nullptr, 0) && colored.IsBool() && colored.GetBool();
+	}
+
+	// RaceMenu's entry for a slider, found by its ID, as the list may have been built anew since the picker opened
+	bool FindEntry(RE::GFxValue& a_menuInstance, double a_sliderID, RE::GFxValue& a_itemList, RE::GFxValue& a_entry)
+	{
+		RE::GFxValue entries;
+		if (!a_menuInstance.GetMember("itemList", &a_itemList) || !a_itemList.GetMember("entryList", &entries) || !entries.IsArray())
+			return false;
+		for (std::uint32_t i = 0; i < entries.GetArraySize(); ++i) {
+			double sliderID = -1.0;
+			if (entries.GetElement(i, &a_entry) && IsSliderEntry(a_entry, &sliderID) && sliderID == a_sliderID)
+				return true;
+		}
+		return false;
+	}
+
+	// The slider entry RaceMenu's list has chosen
+	bool SelectedEntry(RE::GFxValue& a_menuInstance, RE::GFxValue& a_entry)
+	{
+		RE::GFxValue itemList, listState;
+		return a_menuInstance.GetMember("itemList", &itemList) && itemList.GetMember("listState", &listState) && listState.IsObject() &&
+		       listState.GetMember("selectedEntry", &a_entry) && a_entry.IsObject();
+	}
+
+	RE::RaceSexMenu* RaceMenu()
+	{
+		auto* ui = RE::UI::GetSingleton();
+		return ui ? ui->GetMenu<RE::RaceSexMenu>().get() : nullptr;
+	}
+
+	bool CanListLegacyParts(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID)
+	{
+		auto* menu = RaceMenu();
+		return !HasColor(a_entry) && (PartList(menu, a_sliderID) || RaceMenuPartList(menu, a_movie, a_sliderID, true).has_value());
+	}
+
+	// RaceMenu's own parts panel, in newer RaceMenus
+	bool IsRaceMenuPanelOpen(RE::GFxValue& a_menuInstance)
+	{
+		RE::GFxValue panel, visible;
+		return a_menuInstance.GetMember("partsPanel", &panel) && panel.IsDisplayObject() && panel.GetMember("_visible", &visible) &&
+		       visible.IsBool() && visible.GetBool();
+	}
+
+	// The hint row's keys: E and Tab, or the pad's A and B, as RaceMenu's own panel has them
+	FUCK::ManagedHotkey& AcceptKey()
+	{
+		static FUCK::ManagedHotkey key{ RACE::Keys::kKB_E, RACE::Keys::kGP_A };
+		return key;
+	}
+	FUCK::ManagedHotkey& CancelKey()
+	{
+		static FUCK::ManagedHotkey key{ RACE::Keys::kKB_Tab, RACE::Keys::kGP_B };
+		return key;
+	}
+	FUCK::ManagedHotkey& CompareKey()
+	{
+		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kLeftAlt), RACE::Keys::kGP_X };
+		return key;
+	}
+	FUCK::ManagedHotkey& RandomKey()
+	{
+		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kSpacebar), RACE::Keys::kGP_L3 };
+		return key;
+	}
+
+	const std::string kNoGroup = "##all";  // the one group the list has without plugin headers
+
+	// Text cut short with "..." to fit, a whole UTF-8 character at a time, and whether it was
+	std::string FitText(std::string a_text, float a_room, bool* a_cut = nullptr)
+	{
+		const bool cut = FUCK::CalcTextSize(a_text.c_str()).x > a_room;
+		if (a_cut)
+			*a_cut = cut;
+		if (!cut)
+			return a_text;
+		while (!a_text.empty() && FUCK::CalcTextSize((a_text + "...").c_str()).x > a_room) {
+			while (!a_text.empty() && (static_cast<unsigned char>(a_text.back()) & 0xC0) == 0x80)
+				a_text.pop_back();
+			if (!a_text.empty())
+				a_text.pop_back();
+		}
+		return a_text + "...";
+	}
+
+	std::string PartsIniPath() { return FUCK::PluginSettings().GetConfigDirectory() + "\\parts.ini"; }
+
+	// Letters and numbers typed while nothing has the keyboard, for the search. E is Accept's while the search is empty, and a space
+	// is Random's until there's something to put it after
+	void TypeIntoSearch(std::string& a_search)
+	{
+		if (FUCK::IsAnyItemActive() || FUCK::IsKeyDown(ImGuiKey_LeftCtrl) || FUCK::IsKeyDown(ImGuiKey_RightCtrl) || FUCK::IsKeyDown(ImGuiKey_LeftAlt) ||
+			FUCK::IsKeyDown(ImGuiKey_RightAlt))
+			return;
+		for (int key = ImGuiKey_A; key <= ImGuiKey_Z; ++key) {
+			if (FUCK::IsKeyPressed(static_cast<ImGuiKey>(key)) && (key != ImGuiKey_E || !a_search.empty()))
+				a_search.push_back(static_cast<char>('a' + (key - ImGuiKey_A)));
+		}
+		for (int key = ImGuiKey_0; key <= ImGuiKey_9; ++key) {
+			if (FUCK::IsKeyPressed(static_cast<ImGuiKey>(key)))
+				a_search.push_back(static_cast<char>('0' + (key - ImGuiKey_0)));
+		}
+		if (!a_search.empty() && FUCK::IsKeyPressed(ImGuiKey_Space))
+			a_search.push_back(' ');
+		if (!a_search.empty() && FUCK::IsKeyPressed(ImGuiKey_Backspace))
+			a_search.pop_back();
+	}
+}
+
+void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
+{
+	{
+		std::scoped_lock lock(_lock);
+		_enabled = true;
+	}
+	if (a_menuInstance.HasMember("FUCK_origUpdateBottomBar") || a_menuInstance.HasMember("FUCK_origOpenPartsPanel"))
+		return;
+
+	// Newer RaceMenus open their own parts panel from a press on the list and from their Choose Part, both through openPartsPanel. Their
+	// part sliders come here instead, and anything the picker can't list goes on to theirs
+	RE::GFxValue openPartsPanel;
+	if (a_menuInstance.GetMember("openPartsPanel", &openPartsPanel) && openPartsPanel.IsObject()) {
+		class OpenPanelHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				if (!a_params.thisPtr)
+					return;
+				// Any part slider, the vanilla ones' parts read from the game and RaceMenu's own, such as Face Part, from RaceMenu
+				double sliderID = -1.0;
+				if (a_params.argCount > 0 && a_params.args && IsSliderEntry(a_params.args[0], &sliderID) &&
+					(PartList(RaceMenu(), sliderID) || a_params.args[0].HasMember("GetSliderPartData"))) {
+					RacePartPicker::GetSingleton()->AskFor(sliderID);
+					return;
+				}
+				a_params.thisPtr->Invoke("FUCK_origOpenPartsPanel", a_params.retVal, a_params.args, a_params.argCount);
+			}
+		};
+
+		a_menuInstance.SetMember("FUCK_origOpenPartsPanel", openPartsPanel);
+		RE::GFxValue wrapped;
+		a_movie->CreateFunction(&wrapped, new OpenPanelHandler());
+		a_menuInstance.SetMember("openPartsPanel", wrapped);
+		return;
+	}
+
+	RE::GFxValue itemList;
+	if (!a_menuInstance.GetMember("itemList", &itemList) || !itemList.IsObject())
+		return;
+
+	// A listener of our own beside RaceMenu's, which does nothing with a press on these sliders in this version. The list calls each
+	// listener's function by name
+	class PressHandler : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& a_params) override
+		{
+			RE::GFxValue index, entry;
+			if (a_params.argCount == 0 || !a_params.args || !a_params.args[0].GetMember("index", &index) || !index.IsNumber() || index.GetNumber() < 0.0)
+				return;
+
+			// The entry pressed, from the event where the list sends it, else from the list by its index, as RaceMenu's own handler reads it
+			if (!a_params.args[0].GetMember("entry", &entry) || !entry.IsObject()) {
+				RE::GFxValue menuInstance, itemList, entries;
+				auto         widget = RaceWidget::GetSingleton();
+				if (!widget->GetMenuInstance(widget->GetCachedMenuMovie(), menuInstance) || !menuInstance.GetMember("itemList", &itemList) ||
+					!itemList.GetMember("entryList", &entries) || !entries.IsArray() || !entries.GetElement(static_cast<std::uint32_t>(index.GetNumber()), &entry))
+					return;
+			}
+
+			double sliderID = -1.0;
+			auto* movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
+			if (IsSliderEntry(entry, &sliderID) && CanListLegacyParts(movie, entry, sliderID))
+				RacePartPicker::GetSingleton()->AskFor(sliderID);
+		}
+	};
+
+	RE::GFxValue listener, handler;
+	a_movie->CreateObject(&listener);
+	a_movie->CreateFunction(&handler, new PressHandler());
+	listener.SetMember("FUCK_onPartPress", handler);
+
+	RE::GFxValue args[3];
+	a_movie->CreateString(&args[0], "itemPress");
+	args[1] = listener;
+	a_movie->CreateString(&args[2], "FUCK_onPartPress");
+	itemList.Invoke("addEventListener", nullptr, args, 3);
+
+	// Choose Part on the bottom bar, as newer RaceMenus add it, after RaceMenu's own buttons. It's rebuilt on every change of slider
+	class BottomBarHandler : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params& a_params) override
+		{
+			if (!a_params.thisPtr)
+				return;
+			a_params.thisPtr->Invoke("FUCK_origUpdateBottomBar", a_params.retVal, a_params.args, a_params.argCount);
+			// Params exposes a GFxMovie. Use the cached GFxMovieView for AddChooseButton
+			RacePartPicker::GetSingleton()->AddChooseButton(RaceWidget::GetSingleton()->GetCachedMenuMovie(), *a_params.thisPtr);
+		}
+	};
+
+	RE::GFxValue updateBottomBar;
+	if (a_menuInstance.GetMember("updateBottomBar", &updateBottomBar) && updateBottomBar.IsObject()) {
+		a_menuInstance.SetMember("FUCK_origUpdateBottomBar", updateBottomBar);
+		RE::GFxValue wrapped;
+		a_movie->CreateFunction(&wrapped, new BottomBarHandler());
+		a_menuInstance.SetMember("updateBottomBar", wrapped);
+		a_menuInstance.Invoke("updateBottomBar", nullptr, nullptr, 0);
+	}
+	logger::info("Part picker: this RaceMenu has no parts panel, so RaceMenu Enhancer's picks parts");
+}
+
+void RacePartPicker::AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
+{
+	RE::GFxValue entry, navPanel, control;
+	double       sliderID = -1.0;
+	if (!a_movie || !SelectedEntry(a_menuInstance, entry) || !IsSliderEntry(entry, &sliderID) || !CanListLegacyParts(a_movie, entry, sliderID))
+		return;
+	if (!a_menuInstance.GetMember("navPanel", &navPanel) || !navPanel.IsObject() || !a_menuInstance.GetMember("_activateControl", &control))
+		return;
+
+	// The activate key RaceMenu shows for Change Race and Choose Color, E or the pad's A, which a press on the list already is
+	class ClickHandler : public RE::GFxFunctionHandler
+	{
+	public:
+		void Call(Params&) override
+		{
+			RE::GFxValue menuInstance, entry;
+			double       sliderID = -1.0;
+			auto         widget   = RaceWidget::GetSingleton();
+			if (widget->GetMenuInstance(widget->GetCachedMenuMovie(), menuInstance) && SelectedEntry(menuInstance, entry) && IsSliderEntry(entry, &sliderID))
+				RacePartPicker::GetSingleton()->AskFor(sliderID);
+		}
+	};
+
+	RE::GFxValue init, text;
+	a_movie->CreateObject(&init);
+	a_movie->CreateString(&text, "$RACE_PartsTitle"_T);
+	init.SetMember("text", text);
+	init.SetMember("controls", control);
+
+	RE::GFxValue button;
+	if (navPanel.Invoke("addButton", &button, &init, 1) && button.IsObject()) {
+		RE::GFxValue listener, handler, args[3];
+		a_movie->CreateObject(&listener);
+		a_movie->CreateFunction(&handler, new ClickHandler());
+		listener.SetMember("FUCK_onChoosePart", handler);
+		a_movie->CreateString(&args[0], "click");
+		args[1] = listener;
+		a_movie->CreateString(&args[2], "FUCK_onChoosePart");
+		button.Invoke("addEventListener", nullptr, args, 3);
+	}
+	RE::GFxValue update(true);
+	navPanel.Invoke("updateButtons", nullptr, &update, 1);
+}
+
+void RacePartPicker::AskFor(double a_sliderID)
+{
+	std::scoped_lock lock(_lock);
+	if (_enabled && !_open)
+		_askFor = a_sliderID;
+}
+
+bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID)
+{
+	RE::GFxValue itemList, entry, callback;
+	if (!a_movie || !FindEntry(a_menuInstance, a_sliderID, itemList, entry) || HasColor(entry) || !entry.GetMember("callbackName", &callback) ||
+		!callback.IsString())
+		return false;
+
+	std::uint32_t         kind = 0;
+	const auto*           list = PartList(a_menu, a_sliderID, &kind);
+	const auto            ours = list ? std::nullopt : RaceMenuPartList(a_menu, a_movie, a_sliderID);
+	std::vector<Part>     parts;
+	std::set<std::string> plugins;
+
+	const auto addPart = [&](std::uint32_t a_index, RE::BGSHeadPart* a_headPart) {
+		const char* edid = a_headPart->GetFormEditorID();
+		const char* full = a_headPart->GetFullName();
+		Part        part;
+		part.index    = a_index;
+		part.editorID = edid ? edid : "";
+		part.name     = full && *full ? full : part.editorID;
+		if (part.name.empty())
+			part.name = std::format("{:08X}", a_headPart->GetFormID());
+		if (auto* file = a_headPart->GetFile(0))
+			part.plugin = std::string(file->GetFilename());
+		part.search    = Lower(std::format("{}\n{}\n{}", part.name, part.editorID, part.plugin));
+		part.favourite = Lower(std::format("{}|{}", part.plugin, part.editorID.empty() ? part.name : part.editorID));
+		if (!part.plugin.empty())
+			plugins.insert(part.plugin);
+		parts.push_back(std::move(part));
+	};
+
+	// Step 0 is the race's default. If the list has the same part further down, show only that row
+	std::optional<std::uint32_t> defaultAt;
+	if (ours) {
+		if (ours->defaultPart) {
+			const auto inList = std::ranges::find_if(ours->parts, [&](const auto& a_part) { return a_part.second == ours->defaultPart; });
+			if (inList != ours->parts.end())
+				defaultAt = inList->first;
+			else
+				addPart(0, ours->defaultPart);
+		}
+		for (const auto& [step, part] : ours->parts)
+			addPart(step, part);
+	}
+
+	// For RaceMenu-defined sliders such as Face Part, newer builds can supply each part's step, name and plugin through GetSliderPartData
+	RE::GFxValue partData, partList;
+	if (!list && !ours) {
+		RE::GFxValue id(a_sliderID);
+		if (!entry.HasMember("GetSliderPartData") || !entry.Invoke("GetSliderPartData", &partData, &id, 1) || !partData.IsObject() ||
+			!partData.GetMember("parts", &partList) || !partList.IsArray()) {
+			RE::GFxValue text;
+			logger::info("Part picker: can't list '{}' (slider {}, callback '{}'): {}", entry.GetMember("text", &text) && text.IsString() ? text.GetString() : "",
+				a_sliderID, callback.GetString(), DescribeSlider(a_menu, a_sliderID));
+			return false;
+		}
+		for (std::uint32_t i = 0; i < partList.GetArraySize(); ++i) {
+			RE::GFxValue item, index, name, source;
+			if (!partList.GetElement(i, &item) || !item.IsObject() || !item.GetMember("index", &index) || !index.IsNumber())
+				continue;
+			Part part;
+			part.index  = static_cast<std::uint32_t>(std::max(0.0, index.GetNumber()));
+			part.name   = item.GetMember("name", &name) && name.IsString() ? PlainName(TranslateLabel(a_movie, name.GetString())) : "";
+			part.plugin = item.GetMember("source", &source) && source.IsString() ? source.GetString() : "";
+			if (part.name.empty())
+				part.name = std::to_string(part.index);
+			part.search    = Lower(std::format("{}\n{}", part.name, part.plugin));
+			part.favourite = Lower(std::format("{}|{}", part.plugin, part.name));
+			if (!part.plugin.empty())
+				plugins.insert(part.plugin);
+			parts.push_back(std::move(part));
+		}
+	}
+
+	for (std::uint32_t i = 0; list && i < list->size(); ++i) {
+		if (auto* headPart = (*list)[i])
+			addPart(i, headPart);
+	}
+	if (parts.empty())
+		return false;
+
+	RE::GFxValue position, text;
+	const double at = entry.GetMember("position", &position) && position.IsNumber() ? position.GetNumber() : 0.0;
+
+	{
+		std::scoped_lock lock(_lock);
+		_title    = entry.GetMember("text", &text) && text.IsString() ? PlainName(TranslateLabel(a_movie, text.GetString())) : "";
+		_parts    = std::move(parts);
+		_plugins.clear();
+		for (const auto& name : plugins)
+			_plugins.push_back({ name, false });
+		std::ranges::sort(_plugins, [](const PluginFilter& a, const PluginFilter& b) {
+			return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+		});
+		_callback         = callback.GetString();
+		_sliderID         = a_sliderID;
+		_kind             = kind;
+		_initial          = static_cast<std::uint32_t>(std::max(0.0, std::round(at)));
+		_initialRow       = _initial == 0 ? defaultAt.value_or(_initial) : _initial;
+		_selected         = _initialRow;
+		_sent             = _initial;
+		_navFocus.reset();
+		_previewAsk.reset();
+		_acceptAsk.reset();
+		_cancelAsk        = false;
+		_search.clear();
+		_searchActive      = false;
+		_scrollToSelected = true;
+		_comparing        = false;
+		if (!std::exchange(_favouritesLoaded, true))
+			LoadFavourites();
+		_openedAt         = FUCK::GetTime();
+		_open             = true;
+		logger::info("Part picker: {} parts for '{}'", _parts.size(), _title);
+	}
+
+	// Out of the way, as RaceMenu's own panels put them, so the list doesn't show through and its tabs can't be stepped beneath
+	ShowRaceMenuPanels(a_movie, a_menuInstance, false);
+	return true;
+}
+
+void RacePartPicker::Close()
+{
+	std::scoped_lock lock(_lock);
+	_open          = false;
+	_searchActive  = false;
+	_closedAt      = FUCK::GetTime();
+	_panelsBackAsk = true;  // once the picker's faded out, in the movie update
+}
+
+void RacePartPicker::Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index)
+{
+	std::string callback;
+	double      sliderID = 0.0;
+	bool        send     = false;
+	{
+		std::scoped_lock lock(_lock);
+		callback = _callback;
+		sliderID = _sliderID;
+		send     = _sent != a_index;
+	}
+
+	// The slider moved to it, as RaceMenu's own panel does, and the game told if a preview hadn't already
+	RE::GFxValue itemList, entry;
+	if (FindEntry(a_menuInstance, sliderID, itemList, entry)) {
+		entry.SetMember("position", RE::GFxValue(static_cast<double>(a_index)));
+		itemList.Invoke("requestUpdate", nullptr, nullptr, 0);
+	}
+	if (send)
+		CallGame(a_movie, callback, { static_cast<double>(a_index), sliderID });
+	Close();
+}
+
+void RacePartPicker::ReportPartColor(RE::RaceSexMenu* a_menu, RE::GFxValue& a_menuInstance, bool a_open)
+{
+	// Hair's colour while hair, a beard, or brows are picked, here or in RaceMenu's own panel, as the game tints all three with it
+	std::optional<std::uint32_t> kind;
+	if (a_open) {
+		std::scoped_lock lock(_lock);
+		kind = _kind;
+	} else if (IsRaceMenuPanelOpen(a_menuInstance)) {
+		RE::GFxValue  entry;
+		double        sliderID = -1.0;
+		std::uint32_t found    = 0;
+		if (SelectedEntry(a_menuInstance, entry) && IsSliderEntry(entry, &sliderID) && PartList(a_menu, sliderID, &found))
+			kind = found;
+	}
+
+	const bool hairy = kind && (*kind == kKindHair || *kind == kKindBeard || *kind == kKindBrows);
+	RaceColorPicker::GetSingleton()->SetPartTint(hairy ? std::optional(kTintHair) : std::nullopt);
+}
+
+void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
+{
+	if (RaceWidget::GetSingleton()->IsJournalOpen()) {
+		_searchActive = false;
+		return;
+	}
+
+	std::optional<double>        askFor;
+	std::optional<std::uint32_t> preview, accept;
+	bool                         cancel = false, open = false;
+	{
+		std::scoped_lock lock(_lock);
+		askFor = std::exchange(_askFor, std::nullopt);
+		accept = std::exchange(_acceptAsk, std::nullopt);
+		cancel = std::exchange(_cancelAsk, false);
+		open   = _open;
+		if (open && _previewAsk && *_previewAsk != _sent && FUCK::GetTime() - _lastSend >= kPreviewGap)
+			preview = std::exchange(_previewAsk, std::nullopt);
+	}
+
+	// Release _lock before calling the movie, which can call back into the picker
+	if (askFor && !open) {
+		open = Open(a_menu, a_movie, a_menuInstance, *askFor);
+
+		// Not a slider the picker could list, so RaceMenu's own panel, where there is one
+		RE::GFxValue itemList, entry;
+		if (!open && a_menuInstance.HasMember("FUCK_origOpenPartsPanel") && FindEntry(a_menuInstance, *askFor, itemList, entry))
+			a_menuInstance.Invoke("FUCK_origOpenPartsPanel", nullptr, &entry, 1);
+	}
+
+	if (open && cancel) {
+		std::string   callback;
+		double        sliderID = 0.0;
+		std::uint32_t initial = 0, sent = 0;
+		{
+			std::scoped_lock lock(_lock);
+			callback = _callback;
+			sliderID = _sliderID;
+			initial  = _initial;
+			sent     = _sent;
+		}
+		if (sent != initial)
+			CallGame(a_movie, callback, { static_cast<double>(initial), sliderID });
+		Close();
+		open = false;
+	} else if (open && accept) {
+		Accept(a_movie, a_menuInstance, *accept);
+		open = false;
+	} else if (open && preview) {
+		std::string callback;
+		double      sliderID = 0.0;
+		{
+			std::scoped_lock lock(_lock);
+			callback  = _callback;
+			sliderID  = _sliderID;
+			_sent     = *preview;
+			_lastSend = FUCK::GetTime();
+		}
+		CallGame(a_movie, callback, { static_cast<double>(*preview), sliderID });
+	}
+
+	if (open)
+		HoldRaceMenuPanelsHidden(a_menuInstance);
+
+	// Restore RaceMenu's panels once the picker has had kPickerOut to fade. Reopening the picker supersedes the restore request
+	bool panelsBack = false;
+	{
+		std::scoped_lock lock(_lock);
+		if (_panelsBackAsk && (open || FUCK::GetTime() - _closedAt >= kPickerOut)) {
+			panelsBack     = !open;
+			_panelsBackAsk = false;
+		}
+	}
+	if (panelsBack)
+		ShowRaceMenuPanels(nullptr, a_menuInstance, true);
+
+	ReportPartColor(a_menu, a_menuInstance, open);
+}
+
+void RacePartPicker::OnRaceMenuClose()
+{
+	std::scoped_lock lock(_lock);
+	_open = false;
+	_searchActive = false;
+	_askFor.reset();
+	_previewAsk.reset();
+	_acceptAsk.reset();
+	_cancelAsk     = false;
+	_closedAt      = -1.0;
+	_panelsBackAsk = false;
+	_parts.clear();
+	_plugins.clear();
+	RaceColorPicker::GetSingleton()->SetPartTint(std::nullopt);
+}
+
+bool RacePartPicker::IsOpen() const
+{
+	std::scoped_lock lock(_lock);
+	return _open;
+}
+
+bool RacePartPicker::HoldsSliderPanel() const
+{
+	std::scoped_lock lock(_lock);
+	return _open || (_closedAt >= 0.0 && FUCK::GetTime() - _closedAt < kPanelReturns);
+}
+
+void RacePartPicker::Cancel()
+{
+	std::scoped_lock lock(_lock);
+	if (_open)
+		_cancelAsk = true;
+}
+
+void RacePartPicker::Draw()
+{
+	std::scoped_lock lock(_lock);
+
+	// Tab leaves the search field first, then cancels the picker as in RaceMenu's own panel
+	FUCK::PushItemFlag(FUCK::ItemFlags::kNoTabStop, true);
+
+	// The pad drives the list without RB held, as RaceMenu's own panel takes it
+	RaceWidget::KeepGamepadFocus();
+
+	const float line    = FUCK::GetFrameHeightWithSpacing();
+	const float spacing = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const bool  settled = FUCK::GetTime() - _openedAt >= kSettle;
+
+	if (settled)
+		TypeIntoSearch(_search);
+
+	const bool        anyOn    = std::ranges::any_of(_plugins, &PluginFilter::on);
+	const auto        pluginOn = [&](const std::string& a_plugin) {
+		if (!anyOn)
+			return true;
+		const auto it = std::ranges::find(_plugins, a_plugin, &PluginFilter::name);
+		return it != _plugins.end() && it->on;
+	};
+
+	// Two columns as RaceMenu's own panel has them: the parts on the left, the plugins they're from on the right
+	const ImVec2 avail   = FUCK::GetContentRegionAvail();
+	const float  rightW  = std::max(FUCK::Scale(140.0f), avail.x * 0.38f);
+	const float  leftW   = std::max(FUCK::Scale(140.0f), avail.x - rightW - spacing);
+	const float  columnH = std::max(line * 6.0f, avail.y - line * 2.4f);
+
+	std::size_t                  shown      = 0;
+	const Part*                  chosenPart = nullptr;
+	std::optional<std::uint32_t> focused;  // the row the keys or the pad are on
+	bool                         activeBeforeSearch = false;
+	const bool                   tabPressed         = FUCK::IsKeyPressed(ImGuiKey_Tab, false);
+	bool                         tabLeavesSearch   = false;
+	bool                         searchSubmitted  = false;
+
+	FUCK::BeginChild("##RACE_PartLeft", ImVec2(leftW, columnH), false);
+	{
+		FUCK::Header(_title.empty() ? "$RACE_PartsTitle"_T : _title.c_str());
+
+		activeBeforeSearch = FUCK::IsAnyItemActive();
+		tabLeavesSearch    = tabPressed && _searchActive && activeBeforeSearch;
+
+		// Leave the active ID unsubmitted for this frame so ImGui ends the edit with the filter text intact
+		const char* searchId = tabLeavesSearch ? "##RACE_PartSearchLeave" : "##RACE_PartSearch";
+		bool searchActive = false;
+		searchSubmitted = RaceWidget::SearchBox(searchId, &_search, FUCK::GetContentRegionAvail().x, "$RACE_PartsSearchTip"_T,
+			ImGuiInputTextFlags_EnterReturnsTrue, &searchActive);
+		_searchActive = searchActive;
+		const std::string needle = Lower(_search);
+
+		// The parts by plugin, each under a header that folds, as FUCK's sidebar has its groups, in a list whose headers stay put
+		FUCK::BeginStickyList("##RACE_PartList", ImVec2(0.0f, 0.0f));
+		if (searchSubmitted) {
+			FUCK::SetWindowFocus();
+			FUCK::SetNavCursorVisible(true);
+		}
+		FUCK::PushScale(0.9f);  // a little smaller than the panel's text, so more names fit
+
+		const ImVec4 initial = ImVec4(0.98f, 0.86f, 0.35f, 1.0f);  // the part it opened on
+
+		// Group matching parts in the same case-insensitive plugin order as the filters
+		std::vector<std::pair<std::string, std::vector<const Part*>>> groups;
+		std::vector<std::uint32_t>                                     visible;
+		for (const auto& part : _parts) {
+			if (part.index == _selected)
+				chosenPart = &part;
+			if (!pluginOn(part.plugin) || (!needle.empty() && part.search.find(needle) == std::string::npos) ||
+				(_favouritesOnly && !_favourites.contains(part.favourite)))
+				continue;
+			// One group in the game's order without headers
+			const std::string& key = _pluginHeaders ? part.plugin : kNoGroup;
+			auto               it  = std::ranges::find(groups, key, &std::pair<std::string, std::vector<const Part*>>::first);
+			if (it == groups.end())
+				it = groups.insert(groups.end(), { key, {} });
+			it->second.push_back(&part);
+			visible.push_back(part.index);
+		}
+		if (_pluginHeaders)
+			std::ranges::sort(groups, [](const auto& a, const auto& b) { return _stricmp(a.first.c_str(), b.first.c_str()) < 0; });
+		shown = visible.size();
+		const bool focusFirst = searchSubmitted && std::ranges::find(visible, _selected) == visible.end();
+		bool       focusRow   = searchSubmitted;
+
+		// The rows of a group, or of the whole list without headers. Each a favourite row, its star toggled by a click on it or the pad's
+		// Y, the part it opened on marked by its colour rather than the highlight
+		const auto DrawRows = [&](const std::vector<const Part*>& a_rows) {
+			for (const Part* part : a_rows) {
+				FUCK::PushID(static_cast<int>(part->index));
+				const bool chosen    = part->index == _selected;
+				const bool start     = part->index == _initialRow;
+				const bool wasFav    = _favourites.contains(part->favourite);
+				bool       favourite = wasFav;
+				if (start)
+					FUCK::PushStyleColor(ImGuiCol_Text, initial);
+				const bool pressed = FUCK::FavouriteSelectable(part->name.c_str(), chosen && !start, &favourite);
+				if (start)
+					FUCK::PopStyleColor();
+				if (favourite != wasFav) {
+					if (favourite)
+						_favourites.insert(part->favourite);
+					else
+						_favourites.erase(part->favourite);
+					SaveFavourites();
+				}
+
+				// A press on the one chosen takes it, as do E, Enter, the pad's A, and Accept
+				if (pressed && settled && !searchSubmitted) {
+					if (chosen) {
+						_acceptAsk = part->index;
+					} else {
+						_selected   = part->index;
+						_previewAsk = part->index;
+					}
+				}
+				if (FUCK::IsItemFocused())
+					focused = part->index;
+
+				// Its editor ID, when it differs from its name, and its plugin
+				if (FUCK::IsItemHovered()) {
+					auto tip = part->editorID.empty() || part->editorID == part->name ? part->plugin : std::format("{}\n{}", part->editorID, part->plugin);
+					if (start)
+						tip = std::format("{}{}{}", tip, tip.empty() ? "" : "\n", "$RACE_PartsStarting"_T);
+					if (!tip.empty())
+						FUCK::SetTooltip(tip.c_str());
+				}
+				// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
+				if (chosen && _scrollToSelected) {
+					FUCK::SetScrollHereY(0.5f);
+					FUCK::SetItemDefaultFocus();
+					FUCK::SetKeyboardFocusHere(-1);
+					_scrollToSelected = false;
+				}
+				if (focusRow && (chosen || focusFirst)) {
+					FUCK::SetKeyboardFocusHere(-1);
+					focusRow = false;
+				}
+				FUCK::PopID();
+			}
+		};
+
+		for (auto& [plugin, rows] : groups) {
+			if (!_pluginHeaders) {
+				DrawRows(rows);
+				continue;
+			}
+			// The chosen part's group opens to show it, once, as the picker opens or a random one's picked
+			bool& open = _pluginOpen.try_emplace(plugin, true).first->second;
+			if (((_scrollToSelected || searchSubmitted) && std::ranges::any_of(rows, [&](const Part* a_part) { return a_part->index == _selected; })) ||
+				(focusRow && focusFirst))
+				open = true;
+			// FUCK cuts a long name short to clear the count, with the whole of it in a tooltip
+			const std::string name = plugin.empty() ? std::string("?") : plugin;
+			if (FUCK::StickyHeader(name.c_str(), &open, static_cast<int>(rows.size()), 0))
+				DrawRows(rows);
+		}
+
+		// Preview where keyboard or pad focus lands, a frame after the press. A click on the row already selects it.
+		// Leave the selection alone when a click on the star changes focus
+		const bool clicking = FUCK::IsMouseDown(ImGuiMouseButton_Left) || FUCK::IsMouseDown(ImGuiMouseButton_Right);
+		if (settled && !clicking && focused && focused != _navFocus && *focused != _selected) {
+			_selected   = *focused;
+			_previewAsk = *focused;
+		}
+		_navFocus = focused;
+
+		// A random one of those showing, other than the one chosen
+		if (_randomAsk && settled) {
+			std::erase(visible, _selected);
+			if (!visible.empty()) {
+				static std::mt19937 rng{ std::random_device{}() };
+				_selected         = visible[std::uniform_int_distribution<std::size_t>(0, visible.size() - 1)(rng)];
+				_previewAsk       = _selected;
+				_scrollToSelected = true;
+			}
+		}
+		_randomAsk = false;
+		if (shown == 0)
+			FUCK::TextDisabled("%s", "$RACE_PartsNoMatch"_T);
+		FUCK::PopScale();
+		FUCK::EndStickyList();
+	}
+	FUCK::EndChild();
+
+	FUCK::SameLine();
+
+	FUCK::BeginChild("##RACE_PartRight", ImVec2(rightW, columnH), false);
+	{
+		FUCK::Header("$RACE_PartsFilter"_T);
+		FUCK::BeginChild("##RACE_PartPlugins", ImVec2(0.0f, 0.0f), true);
+		// A little smaller, so longer plugin names fit the narrow column
+		FUCK::PushScale(0.85f);
+		(void)FUCK::Checkbox("$RACE_PartsFavourites"_T, &_favouritesOnly, false, false);
+		if (FUCK::Checkbox("$RACE_PartsPluginHeaders"_T, &_pluginHeaders, false, false))
+			SaveFavourites();
+		FUCK::Separator();
+		const float boxW = FUCK::GetFrameHeight() + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing).x;
+		for (auto& plugin : _plugins) {
+			FUCK::PushID(plugin.name.c_str());
+			const bool cut = boxW + FUCK::CalcTextSize(plugin.name.c_str()).x > FUCK::GetContentRegionAvail().x;  // its name runs past the column
+			(void)FUCK::Checkbox(plugin.name.c_str(), &plugin.on, false, false);
+			if (cut && FUCK::IsItemHovered())
+				FUCK::SetTooltip(plugin.name.c_str());
+			FUCK::PopID();
+		}
+		FUCK::PopScale();
+		FUCK::EndChild();
+	}
+	FUCK::EndChild();
+
+	// How many show, and the chosen part's plugin, under their columns
+	FUCK::AlignTextToFramePadding();
+	FUCK::TextDisabled("%zu", shown);
+	// The plugin against the right edge, reaching back as far as the count, and only cut short past that
+	if (chosenPart && !chosenPart->plugin.empty()) {
+		const float countEnd = FUCK::GetItemRectMax().x + spacing * 2.0f;
+		FUCK::SameLine();
+		const float right = FUCK::GetCursorScreenPos().x + FUCK::GetContentRegionAvail().x;
+		bool        cut   = false;
+		const auto  text  = FitText(chosenPart->plugin, std::max(0.0f, right - countEnd), &cut);
+		FUCK::SetCursorScreenPos(ImVec2(right - FUCK::CalcTextSize(text.c_str()).x, FUCK::GetCursorScreenPos().y));
+		FUCK::TextDisabled("%s", text.c_str());
+		if (cut && FUCK::IsItemHovered())
+			FUCK::SetTooltip(chosenPart->plugin.c_str());
+	}
+
+	// Draw the hints unseen at full size once, then use that width to fit them on one row. Measuring the scaled row again
+	// would make the size chase itself each frame. Leave an extra gap at the right since labels and gaps shrink unevenly
+	const float hintsRoom = FUCK::GetContentRegionAvail().x - spacing * 3.0f;
+	const bool  measuring = _hintFullW <= 0.0f;
+	_hintScale            = measuring || hintsRoom <= 0.0f ? 1.0f : std::clamp(hintsRoom / _hintFullW, 0.6f, 1.0f);
+	if (measuring)
+		FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+	const auto hintFlags = FUCK::HotkeyFlags::kAlignNear | FUCK::HotkeyFlags::kLabelRight | FUCK::HotkeyFlags::kCtrlToRebind |
+	                           FUCK::HotkeyFlags::kAlwaysHighlight | FUCK::HotkeyFlags::kRegularLabel;
+	const float hintsX = FUCK::GetCursorScreenPos().x;
+	const float s      = _hintScale;
+	if (FUCK::DrawManagedHotkey("$RACE_PartsAccept"_T, AcceptKey(), hintFlags, s, s) && settled && !searchSubmitted)
+		_acceptAsk = _selected;
+	FUCK::SameLine(0.0f, spacing * 3.0f * s);
+	if (FUCK::DrawManagedHotkey("$RACE_PartsCancel"_T, CancelKey(), hintFlags, s, s) && !tabLeavesSearch)
+		_cancelAsk = true;
+	FUCK::SameLine(0.0f, spacing * 3.0f * s);
+	(void)FUCK::DrawManagedHotkey("$RACE_PartsCompare"_T, CompareKey(), hintFlags, s, s);
+	const bool compareHeld = FUCK::IsItemActive();  // held with the mouse, as with the key
+	FUCK::SameLine(0.0f, spacing * 3.0f * s);
+	if (FUCK::DrawManagedHotkey("$RACE_PartsRandom"_T, RandomKey(), hintFlags, s, s) && settled)
+		_randomAsk = true;
+	if (measuring) {
+		_hintFullW = std::max(1.0f, FUCK::GetItemRectMax().x - hintsX);
+		FUCK::PopStyleVar();
+	}
+
+	if (settled) {
+		// Enter and Esc can end an edit in InputText. Leave that press with the field
+		const bool editing = searchSubmitted || activeBeforeSearch || FUCK::IsAnyItemActive();
+		if (!editing && ((FUCK::IsKeyPressed(ImGuiKey_E, false) && _search.empty()) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) ||
+						   FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
+			_acceptAsk = _selected;
+
+		// With the field unfocused, Esc clears the search first
+		if (!editing && FUCK::IsKeyPressed(ImGuiKey_Escape, false)) {
+			if (_search.empty())
+				_cancelAsk = true;
+			else
+				_search.clear();
+		}
+		if ((tabPressed && !tabLeavesSearch) || FUCK::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+			_cancelAsk = true;
+
+		if (!editing && ((FUCK::IsKeyPressed(ImGuiKey_Space, false) && _search.empty()) || FUCK::IsKeyPressed(ImGuiKey_GamepadL3, false)))
+			_randomAsk = true;
+
+		// The part it opened on while Compare's held, then back to the one chosen
+		const bool comparing = compareHeld || FUCK::IsKeyDown(ImGuiKey_LeftAlt) || FUCK::IsKeyDown(ImGuiKey_GamepadFaceLeft);
+		if (comparing != _comparing) {
+			_comparing  = comparing;
+			_previewAsk = comparing ? _initial : _selected;
+		}
+	}
+
+	FUCK::PopItemFlag();
+}
+
+void RacePartPicker::LoadFavourites()
+{
+	CSimpleIniA ini;
+	ini.SetUnicode();
+	if (ini.LoadFile(PartsIniPath().c_str()) < 0)
+		return;
+	CSimpleIniA::TNamesDepend keys;
+	ini.GetAllKeys("Favourites", keys);
+	for (const auto& key : keys)
+		_favourites.insert(Lower(key.pItem));
+	_pluginHeaders = ini.GetBoolValue("View", "PluginHeaders", false);
+}
+
+void RacePartPicker::SaveFavourites() const
+{
+	CSimpleIniA ini;
+	ini.SetUnicode();
+	for (const auto& key : _favourites)
+		ini.SetBoolValue("Favourites", key.c_str(), true);
+	if (_pluginHeaders)
+		ini.SetBoolValue("View", "PluginHeaders", true);
+	std::error_code ec;
+	fs::create_directories(FUCK::PluginSettings().GetConfigDirectory(), ec);
+	ini.SaveFile(PartsIniPath().c_str());
+}

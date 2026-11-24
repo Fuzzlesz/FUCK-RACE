@@ -9,6 +9,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-PartPicker.h"
 #include "RACE-Presets.h"
 #include "RACE-Reference.h"
 #include "RACE-Settings.h"
@@ -29,6 +30,16 @@ namespace
 		RE::GFxValue::DisplayInfo dinfo;
 		return modeSelect.GetDisplayInfo(&dinfo) &&
 		       dinfo.IsFlagSet(RE::GFxValue::DisplayInfo::Flag::kAlpha) && dinfo.GetAlpha() < 50.0;
+	}
+
+	// Retain the last valid tab while Scaleform is rebuilding its controls
+	int ReadMode(RE::GFxValue& a_menuInstance)
+	{
+		RE::GFxValue modeSelect, mode;
+		if (!a_menuInstance.GetMember("modeSelect", &modeSelect) || !modeSelect.IsObject() ||
+			!modeSelect.Invoke("getMode", &mode, nullptr, 0) || !mode.IsNumber())
+			return -1;
+		return static_cast<int>(mode.GetNumber());
 	}
 
 	// RaceMenu's part picker, opened with E over a part's slider in newer RaceMenus, and missing from older ones
@@ -61,7 +72,10 @@ void RaceWidget::Initialize()
 				}
 			} else {
 				widget->_cachedRaceMenuMovie = nullptr;
+				widget->_currentMode         = -1;
+				widget->_mirrorAsk           = false;
 				RacePresets::GetSingleton()->OnRaceMenuClose();
+				RacePartPicker::GetSingleton()->OnRaceMenuClose();
 			}
 		} else if (name == RE::JournalMenu::MENU_NAME) {
 			widget->_isJournalOpen = opening;
@@ -150,6 +164,13 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 		RE::GFxValue menuInstance;
 		if (GetMenuInstance(a_menu->uiMovie.get(), menuInstance)) {
 			UpdateNameEntryLock(menuInstance);
+			const int mode = ReadMode(menuInstance);
+			if (mode >= 0) {
+				const int previousMode = _currentMode.exchange(mode);
+				if (mode == 3 && previousMode != 3)
+					_mirrorAsk = true;
+			}
+			const int currentMode = GetCurrentMode();
 
 			if (SKEE64Compat::IsPresent()) {
 				if (!menuInstance.HasMember("FUCK_HooksApplied")) {
@@ -221,49 +242,44 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 
 					RaceColorPicker::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), menuInstance);
 					RacePresets::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), menuInstance);
+					RacePartPicker::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), menuInstance);
 
 					menuInstance.SetMember("FUCK_HooksApplied", RE::GFxValue(true));
 				}
 
 				RaceColorPicker::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), menuInstance);
-				RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), menuInstance, GetCurrentMode());
+				RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), menuInstance, currentMode);
+				RacePartPicker::GetSingleton()->OnAdvanceMovie(a_menu, a_menu->uiMovie.get(), menuInstance);
 
-				// Apply Sculpt Panel Hooks
-				if (GetCurrentMode() == 3) {
+				if (currentMode == 3 && !IsJournalOpen()) {
 					RE::GFxValue vertexEditor;
 					if (menuInstance.GetMember("vertexEditor", &vertexEditor) && vertexEditor.IsObject()) {
-						// Hook Wireframe
-						RE::GFxValue wireframeDisplay, foreground;
-						if (vertexEditor.GetMember("wireframeDisplay", &wireframeDisplay) && wireframeDisplay.GetMember("foreground", &foreground)) {
-							RE::GFxValue currentBeginRotate;
-							if (foreground.GetMember("beginRotateMesh", &currentBeginRotate) && currentBeginRotate.IsObject()) {
-								if (!currentBeginRotate.HasMember("FUCK_IsHooked")) {
-									foreground.SetMember("FUCK_origBeginRotateMesh", currentBeginRotate);
-
-									class BeginRotateHandler : public RE::GFxFunctionHandler
-									{
-									public:
-										void Call(Params& a_params) override
-										{
-											if (RaceWidget::GetSingleton()->IsWireframeFrozen())
-												return;  // Block execution
-											if (a_params.thisPtr) {
-												a_params.thisPtr->Invoke("FUCK_origBeginRotateMesh", a_params.retVal, a_params.args, a_params.argCount);
-											}
-										}
-									};
-
-									RE::GFxValue newBeginRotate;
-									a_menu->uiMovie->CreateFunction(&newBeginRotate, new BeginRotateHandler());
-
-									newBeginRotate.SetMember("FUCK_IsHooked", RE::GFxValue(true));
-
-									foreground.SetMember("beginRotateMesh", newBeginRotate);
-									foreground.SetMember("onPressAux", newBeginRotate);
+						// Mark the foreground clip so the handler is installed only once for each wireframe
+						RE::GFxValue wireframeDisplay, foreground, original;
+						if (vertexEditor.GetMember("wireframeDisplay", &wireframeDisplay) &&
+							wireframeDisplay.GetMember("foreground", &foreground) && foreground.IsObject() &&
+							!foreground.HasMember("FUCK_origBeginRotateMesh") &&
+							foreground.GetMember("beginRotateMesh", &original) && original.IsObject()) {
+							class BeginRotateHandler : public RE::GFxFunctionHandler
+							{
+							public:
+								void Call(Params& a_params) override
+								{
+									if (!RaceWidget::GetSingleton()->IsWireframeFrozen() && a_params.thisPtr)
+										a_params.thisPtr->Invoke("FUCK_origBeginRotateMesh", a_params.retVal, a_params.args, a_params.argCount);
 								}
+							};
+
+							if (foreground.SetMember("FUCK_origBeginRotateMesh", original)) {
+								RE::GFxValue handler;
+								a_menu->uiMovie->CreateFunction(&handler, new BeginRotateHandler());
+								foreground.SetMember("beginRotateMesh", handler);
+								foreground.SetMember("onPressAux", handler);
 							}
 						}
 					}
+					if (_mirrorAsk.exchange(false))
+						ApplyMirrorLock();
 				}
 			}
 
@@ -364,32 +380,6 @@ bool RaceWidget::IsOpen() const
 	return isActive && !_isJournalOpen && !stepAside;
 }
 
-int RaceWidget::GetCurrentMode() const
-{
-	if (!_cachedRaceMenuMovie) {
-		return -1;
-	}
-
-	RE::GFxValue menuInstance;
-	if (!GetMenuInstance(_cachedRaceMenuMovie, menuInstance)) {
-		return -1;
-	}
-
-	RE::GFxValue modeSelect;
-	if (!menuInstance.GetMember("modeSelect", &modeSelect)) {
-		return -1;
-	}
-
-	RE::GFxValue mode;
-	modeSelect.Invoke("getMode", &mode, nullptr, 0);
-
-	if (!mode.IsNumber()) {
-		return -1;
-	}
-
-	return static_cast<int>(mode.GetNumber());
-}
-
 bool RaceWidget::IsOnRaceTab() const
 {
 	if (GetCurrentMode() != 0 || !_cachedRaceMenuMovie)
@@ -424,11 +414,13 @@ void RaceWidget::Draw()
 	RE::GFxValue menuInstance;
 	bool         hasMenu = _cachedRaceMenuMovie && GetMenuInstance(_cachedRaceMenuMovie, menuInstance);
 
-	// Stay up for our picker while RaceMenu's colour field fades modeSelect out
+	// Stay up for our picker while RaceMenu's colour field fades modeSelect out, and for the part's colour while a part's picked, in
+	// RaceMenu's parts panel or ours
 	bool showColor = RaceColorPicker::GetSingleton()->IsFieldOpen();
+	bool partColor = !showColor && RaceColorPicker::GetSingleton()->HasPartColor();
 
-	_isMenuFaded      = hasMenu && !showColor && IsModeSelectFaded(menuInstance);
-	_isPartsPanelOpen = _isMenuFaded && IsPartsPanelOpen(menuInstance);
+	_isMenuFaded      = hasMenu && !showColor && !partColor && IsModeSelectFaded(menuInstance);
+	_isPartsPanelOpen = _isMenuFaded && (IsPartsPanelOpen(menuInstance) || RacePartPicker::GetSingleton()->IsOpen());
 
 	if (currentMode != _lastMode) {
 		if (hasMenu) {
@@ -436,10 +428,6 @@ void RaceWidget::Draw()
 		}
 		if (_lastMode == -1 && Prefs().startFrozen) {
 			animManager->SetPlayerFrozen(true);
-		}
-
-		if (currentMode == 3) {
-			ApplyMirrorLock();
 		}
 
 		_lastMode = currentMode;
@@ -509,8 +497,11 @@ void RaceWidget::Draw()
 	FUCK::BeginGroup();
 	if (_isFittingRoomOpen) {
 		DrawFittingRoomPanel();
-	} else if (showColor) {
-		RaceColorPicker::GetSingleton()->Draw(baseWidth);
+	} else if (showColor || partColor) {
+		// RB held gives the pad to the colour panel, as it does the main one. Only the window, as focusing the colour field would start
+		// typing into its first channel
+		(void)UpdateGamepadFocus();
+		showColor ? RaceColorPicker::GetSingleton()->Draw(baseWidth) : RaceColorPicker::GetSingleton()->DrawPartColor(baseWidth);
 		DrawCameraHelpMarkerSpace();
 	} else if (currentMode == 3) {
 		if (!isGamepad) {
@@ -894,6 +885,41 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 	}
 }
 
+bool RaceWidget::SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip, ImGuiInputTextFlags a_flags, bool* a_active)
+{
+	// One group, so what follows on its line goes beside the field rather than beside the glass
+	FUCK::BeginGroup();
+	FUCK::SetNextItemWidth(a_width);
+	const bool changed = FUCK::InputText(a_id, a_text, a_flags);
+	if (a_active)
+		*a_active = FUCK::IsItemActive();
+	if (a_tip && FUCK::IsItemHovered() && a_text->empty())
+		FUCK::SetTooltip(a_tip);
+
+	// Laid over the field's far end. The group ends at the field's edge, so nothing moves the cursor back past the glass, which
+	// ImGui would take for growing the window by hand
+	const ImVec2 min  = FUCK::GetItemRectMin();
+	const ImVec2 max  = FUCK::GetItemRectMax();
+	const ImVec2 pad  = FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding);
+	const ImVec2 icon = FUCK::CalcTextSize(ICON_FA_MAGNIFYING_GLASS);
+	FUCK::SetCursorScreenPos(ImVec2(max.x - pad.x - icon.x, std::round(min.y + (max.y - min.y - icon.y) * 0.5f)));
+	FUCK::TextDisabled("%s", ICON_FA_MAGNIFYING_GLASS);
+	FUCK::EndGroup();
+	return changed;
+}
+
+void RaceWidget::KeepGamepadFocus()
+{
+	// RB held is the widget's, and a popup of the panel's own keeps it
+	if (FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad || FUCK::IsInputDown(RACE::Keys::kGP_RB) ||
+		FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
+		return;
+	if (!FUCK::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+		FUCK::SetWindowFocus();
+		FUCK::SetNavCursorVisible(true);
+	}
+}
+
 bool RaceWidget::UpdateGamepadFocus()
 {
 	static bool s_wasRbDown  = false;
@@ -1074,7 +1100,13 @@ void RaceWidget::DrawFittingRoomPanel()
 
 	float equipIndent = DrawGamepadEquipCombo(comboWidth, requestFocus);
 
-	DrawIdleSelector(comboWidth, requestFocus);
+	// No idles while a weapon or spell is out, or on its way in or out, as changing the idle then leaves the character broken once
+	// Fitting Room closes. Its weapons can be shown drawn
+	auto*      player  = RE::PlayerCharacter::GetSingleton();
+	const bool readied = player && player->AsActorState()->GetWeaponState() != RE::WEAPON_STATE::kSheathed;
+
+	if (!readied)
+		DrawIdleSelector(comboWidth, requestFocus);
 
 	if (requestFocus) {
 		FUCK::SetKeyboardFocusHere(0);
@@ -1083,8 +1115,12 @@ void RaceWidget::DrawFittingRoomPanel()
 
 	float rowStartX = FUCK::GetCursorPos().x;
 
-	GatherPlaybackRow(comboWidth, rowStartX);
-	DrawPlaybackControls();
+	if (readied) {
+		FUCK::Dummy(ImVec2(0.0f, 0.0f));  // the tool buttons go on beside it, against the right as with the playback row
+	} else {
+		GatherPlaybackRow(comboWidth, rowStartX);
+		DrawPlaybackControls();
+	}
 	DrawToolButtons(comboWidth, rowStartX);
 
 	// Fitting Room moves the camera itself for now, so the camera controls don't apply
@@ -1147,6 +1183,9 @@ void RaceWidget::ApplyMirrorLock()
 				for (std::uint32_t i = 0; i < count; ++i) {
 					RE::GFxValue brush;
 					if (brushesArr.GetElement(i, &brush) && brush.IsObject()) {
+						RE::GFxValue mirror;
+						if (brush.GetMember("mirror", &mirror) && mirror.IsNumber() && mirror.GetNumber() == targetValue)
+							continue;
 						brush.SetMember("mirror", RE::GFxValue(targetValue));
 
 						if (hasCharGen && charGen.IsObject()) {
@@ -1169,9 +1208,10 @@ void RaceWidget::ApplyMirrorLock()
 				for (std::uint32_t i = 0; i < entryCount; ++i) {
 					RE::GFxValue entry;
 					if (entryList.GetElement(i, &entry) && entry.IsObject()) {
-						RE::GFxValue textVal;
+						RE::GFxValue textVal, position;
 						if (entry.GetMember("text", &textVal) && textVal.IsString()) {
-							if (std::string_view(textVal.GetString()) == "$Mirror") {
+							if (std::string_view(textVal.GetString()) == "$Mirror" &&
+								(!entry.GetMember("position", &position) || !position.IsNumber() || position.GetNumber() != targetValue)) {
 								entry.SetMember("position", RE::GFxValue(targetValue));
 
 								RE::GFxValue brushRef;
@@ -1216,7 +1256,7 @@ void RaceWidget::DrawSculptPanel()
 	const float right     = rowStartX + comboWidth - (stopWidth - boxSize) * 0.5f;
 	if (DrawTuckedCheckbox("$RACE_DisableMirror"_T, &Prefs().disableMirror, right, _mirrorRowWidth)) {
 		SaveSettings();
-		ApplyMirrorLock();
+		_mirrorAsk = true;
 	}
 	DrawTuckedCheckbox("$RACE_FreezeWireframe"_T, &_freezeWireframe, right, _freezeRowWidth);
 

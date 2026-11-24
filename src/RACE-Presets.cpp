@@ -5,12 +5,23 @@
 
 #include "RACE-Camera.h"
 #include "RACE-Compat.h"
+#include "RACE-Inputs.h"
+#include "RACE-PartPicker.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
-#include <charconv>
-#include <fstream>
-#include <thread>
+// The Recycle Bin, for deleting presets. Last, so its macros reach none of the headers above
+#ifndef NOMINMAX
+#	define NOMINMAX
+#endif
+#include <Windows.h>
+#include <shellapi.h>
+#ifdef small
+#	undef small
+#endif
+#ifdef GetObject
+#	undef GetObject
+#endif
 
 // A .jslot as RaceMenu writes it, only the parts read here. Its other keys are skipped. Not in the anonymous namespace below,
 // as glaze can't reflect a type with internal linkage
@@ -36,9 +47,10 @@ namespace PresetJson
 
 	struct Jslot
 	{
-		JslotActor             actor;
-		std::vector<JslotPart> headParts;
-		std::vector<JslotTint> tintInfo;
+		JslotActor               actor;
+		std::vector<JslotPart>   headParts;
+		std::vector<JslotTint>   tintInfo;
+		std::vector<std::string> modNames;  // the plugins it uses, as RaceMenu lists them
 	};
 }
 
@@ -47,10 +59,16 @@ namespace
 	// RaceMenu's own folder, as its file dialog has it, from the game's folder
 	constexpr const char* kPresetsDir = "Data\\SKSE\\Plugins\\CharGen\\Presets";
 
-	constexpr int   kPortraitSize  = 320;
-	constexpr int   kPortraitShown = 256;     // its tooltip's width before the resolution scale, drawn finer than it's shown
-	constexpr float kCardSide      = 110.0f;  // at 1080p
-	constexpr int   kReadsAFrame   = 4;
+	constexpr int kPortraitSize  = 320;
+	constexpr int kPortraitShown = 256;  // its tooltip's width before the resolution scale, drawn finer than it's shown
+
+	// RaceMenu's reader, a few presets each movie update, and a host's own, as many as fit in a few milliseconds a frame
+	constexpr int  kReadsAFrame = 4;
+	constexpr auto kHostReadFor = std::chrono::milliseconds(4);
+
+	// How long a preset message stays up, and how a failure is coloured
+	constexpr double kNoteSeconds = 4.0;
+	constexpr ImVec4 kNoteBad{ 0.95f, 0.45f, 0.35f, 1.0f };
 
 	// The copy's steps: RaceMenu's load, then its model's build. Each gives up after a while, so one bad preset can't stall the rest
 	constexpr double kStepMax      = 5.0;
@@ -63,13 +81,15 @@ namespace
 	constexpr float  kCopyDepth    = 1000.0f;  // under the player, out of the camera's sight
 
 	// A change of race or sex rebuilds the character, which RaceMenu shows with its loading icon
-	constexpr double kSwitchMin        = 0.25;
+	constexpr double kSwitchMin = 0.25;
+	constexpr double kSwitchMax = 6.0;
+
+	// The camera's framing held through a load, until the new head's built and posed
 	constexpr double kFramingSettle    = 0.2;   // the least a load holds the framing, for the head's rebuild to start
 	constexpr double kFramingStill     = 0.3;   // the head unmoved this long before the held framing moves onto it, past its posing
 	constexpr double kFramingNoRebuild = 1.0;   // given up waiting for the model's rebuild, should a load not need one
 	constexpr float  kFramingStillMove = 0.2f;  // a frame's move small enough to count as still
 	constexpr double kFramingHoldMax   = 2.0;   // let go regardless after this
-	constexpr double kSwitchMax        = 6.0;
 
 	// RaceMenuDefines.ENTRY_TYPE_RACE and ENTRY_TYPE_SLIDER
 	constexpr double kEntryRace   = 1.0;
@@ -80,10 +100,8 @@ namespace
 
 	WidgetSettings& Prefs() { return RaceSettings::GetSingleton()->widget; }
 
-	// Whether a change of race or sex is safe in this visit. Outside the new game's character creation it leaves the character's skills,
-	// stats, and level as the old race had them, unless ShowRaceMenu NG is there to carry them over, in the pared down menu too. The
-	// new game's is the full menu while the game says it's in character creation, as Game.SetInChargen() does with saving off, a start
-	// that renames the player included
+	// Allow race and sex changes with ShowRaceMenu NG, which preserves skills, stats and level, or in the full menu while
+	// ByCharGenFlag::kDisableSaving is set. Game.SetInChargen() sets that flag when the start disables saving
 	bool RaceSexSafe(RE::GFxValue& a_menuInstance)
 	{
 		if (ShowRaceMenuNGCompat::IsEnabled())
@@ -120,15 +138,15 @@ namespace
 		g_done.push_back({ std::move(a_ref), std::chrono::steady_clock::now() });
 	}
 
-	// The copies done with long enough ago, or all of them
-	void DeleteDone(bool a_all)
+	// Give each retired copy its own grace period, even if RaceMenu closed and reopened
+	void DeleteDone()
 	{
 		std::vector<Done> due;
 		{
 			std::scoped_lock lock(g_doneLock);
 			const auto       now = std::chrono::steady_clock::now();
 			std::erase_if(g_done, [&](Done& a_done) {
-				if (!a_all && now - a_done.at < kLetGoAfter)
+				if (now - a_done.at < kLetGoAfter)
 					return false;
 				due.push_back(std::move(a_done));
 				return true;
@@ -142,11 +160,43 @@ namespace
 
 	std::string ConfigDir() { return FUCK::PluginSettings().GetConfigDirectory(); }
 	std::string FavouritesPath() { return ConfigDir() + "\\presets.ini"; }
+	std::string InFlightPath() { return ConfigDir() + "\\PortraitsInProgress.txt"; }
+
+	// Allow subfolders, but keep the name relative to the presets folder. Windows trims trailing dots and spaces
+	bool ValidPresetName(std::string_view a_name)
+	{
+		if (a_name.empty() || a_name.find_first_of(":*?\"<>|") != std::string_view::npos ||
+			std::ranges::any_of(a_name, [](unsigned char c) { return c < 32; }))
+			return false;
+
+		while (true) {
+			const auto end  = a_name.find_first_of("/\\");
+			const auto part = a_name.substr(0, end);
+			if (part.empty() || part.back() == '.' || part.back() == ' ')
+				return false;
+			if (end == std::string_view::npos)
+				return part.size() != 6 || _strnicmp(part.data(), ".jslot", part.size()) != 0;
+			a_name.remove_prefix(end + 1);
+		}
+	}
 
 	std::string Lower(std::string a_text)
 	{
 		std::ranges::transform(a_text, a_text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		return a_text;
+	}
+
+	// The validated name as RaceMenu takes it, with Windows separators and a .jslot suffix
+	std::optional<std::string> PresetRelPath(std::string_view a_name)
+	{
+		if (!ValidPresetName(a_name))
+			return std::nullopt;
+
+		std::string rel(a_name);
+		std::ranges::replace(rel, '/', '\\');
+		if (Lower(fs::path(rel).extension().string()) != ".jslot")
+			rel += ".jslot";
+		return rel;
 	}
 
 	// The preset's portrait, named and foldered as the preset is, e.g. portraits\Nord\Male\Alvor.png, so it's easy to find
@@ -167,7 +217,7 @@ namespace
 		return a_movie && a_movie->GetVariable(&a_out, "_global.skse.plugins.CharGen") && a_out.IsObject();
 	}
 
-	// Calls one of RaceMenu's CharGen functions as its own panel does. They return nothing, or false, on success
+	// Call CharGen as RaceMenu's panel does. After a successful Invoke, true or a nonzero number means CharGen reported a failure
 	bool CallCharGen(RE::GFxMovieView* a_movie, const char* a_fn, const std::string& a_path, RE::GFxValue* a_out)
 	{
 		RE::GFxValue charGen;
@@ -277,6 +327,15 @@ namespace
 		return preset ? preset->actor.hairColor : std::nullopt;
 	}
 
+	// A colour form set to a colour packed as RGB, opaque
+	void SetColour(RE::BGSColorForm* a_form, std::uint32_t a_rgb)
+	{
+		a_form->color.red   = static_cast<std::uint8_t>((a_rgb >> 16) & 0xFF);
+		a_form->color.green = static_cast<std::uint8_t>((a_rgb >> 8) & 0xFF);
+		a_form->color.blue  = static_cast<std::uint8_t>(a_rgb & 0xFF);
+		a_form->color.alpha = 0xFF;
+	}
+
 	// The races whose tint masks the preset's tints were made on, from those its parts allow, or every playable one when they
 	// don't say. Each slot names its mask, so the race with the most in the same places is who it was made for. Unchanged when
 	// none stand out, e.g. human races sharing their masks
@@ -323,13 +382,39 @@ namespace
 		return out;
 	}
 
-	// The head parts name who a preset was made for: the face its sex, and the races every part is for, as a face shared by many
-	// races is narrowed by eyes or brows made for one. The file's read for it, as RaceMenu's reader only hands back the parts' names
-	void ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex)
+	// The races a preset could be for, likeliest first, as a race mod can reuse another race's head and masks so the head alone can't
+	// tell them apart: a race from a plugin the preset uses, then one from the head's own plugin, then one from the game's own files
+	void PreferRaces(std::vector<RE::TESRace*>& a_races, RE::BGSHeadPart* a_face, const std::vector<std::string>& a_mods)
+	{
+		const auto fileOf = [](RE::TESForm* a_form) -> std::string_view {
+			auto* file = a_form ? a_form->GetFile(0) : nullptr;
+			return file ? file->GetFilename() : std::string_view{};
+		};
+		const auto same = [](std::string_view a, std::string_view b) { return !a.empty() && a.size() == b.size() && _strnicmp(a.data(), b.data(), a.size()) == 0; };
+		constexpr std::string_view kGameFiles[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+
+		const auto faceFile = fileOf(a_face);
+		const auto score    = [&](RE::TESRace* a_race) {
+			const auto file = fileOf(a_race);
+			if (std::ranges::any_of(a_mods, [&](const std::string& a_mod) { return same(file, a_mod); }) &&
+				std::ranges::none_of(kGameFiles, [&](std::string_view a_game) { return same(file, a_game); }))
+				return 0;
+			if (same(file, faceFile))
+				return 1;
+			if (std::ranges::any_of(kGameFiles, [&](std::string_view a_game) { return same(file, a_game); }))
+				return 2;
+			return 3;
+		};
+		std::ranges::stable_sort(a_races, [&](RE::TESRace* a, RE::TESRace* b) { return score(a) < score(b); });
+	}
+
+	// Read the .jslot for race and sex clues, since RaceMenu's preset reader only gives us the names of the parts.
+	// Eyes or brows can narrow down the races when several share a face. Return false if the .jslot can't be read
+	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex)
 	{
 		const auto preset = ReadJslot(a_file);
 		if (!preset)
-			return;
+			return false;
 		const auto tints = TintsOf(*preset);
 
 		const auto racesOf = [](RE::BGSHeadPart* a_part) {
@@ -354,15 +439,42 @@ namespace
 			else if (head)
 				others.push_back(head);
 		}
-		if (!face) {
-			a_races = RacesByTints(tints, a_races, a_sex);
-			return;
+
+		// The sex by the face, else by the most of the other parts made for one, as a head mod's face can be marked for neither or
+		// both, else by its masks' file names, which RaceMenu's own are named for
+		const auto sexOf = [](RE::BGSHeadPart* a_part) {
+			const bool male   = a_part->flags.all(RE::BGSHeadPart::Flag::kMale);
+			const bool female = a_part->flags.all(RE::BGSHeadPart::Flag::kFemale);
+			return male == female ? -1 : (female ? 1 : 0);
+		};
+		if (face)
+			a_sex = sexOf(face);
+		if (a_sex < 0) {
+			int votes[2] = { 0, 0 };
+			for (auto* part : others) {
+				if (const int sex = sexOf(part); sex >= 0)
+					++votes[sex];
+			}
+			if (votes[0] != votes[1])
+				a_sex = votes[1] > votes[0] ? 1 : 0;
+		}
+		if (a_sex < 0) {
+			int votes[2] = { 0, 0 };
+			for (const auto& tint : preset->tintInfo) {
+				const auto name = Lower(fs::path(tint.texture).filename().string());
+				if (name.find("female") != std::string::npos)
+					++votes[1];
+				else if (name.find("male") != std::string::npos)
+					++votes[0];
+			}
+			if (votes[0] != votes[1])
+				a_sex = votes[1] > votes[0] ? 1 : 0;
 		}
 
-		const bool male   = face->flags.all(RE::BGSHeadPart::Flag::kMale);
-		const bool female = face->flags.all(RE::BGSHeadPart::Flag::kFemale);
-		if (male != female)
-			a_sex = female ? 1 : 0;
+		if (!face) {
+			a_races = RacesByTints(tints, a_races, a_sex);
+			return true;
+		}
 
 		// The races whose own default head it is, as a face is made for those, e.g. FemaleHeadHighElf for High Elves, whereas
 		// its valid races are a list shared by many
@@ -379,7 +491,8 @@ namespace
 			}
 			if (!owners.empty()) {
 				a_races = RacesByTints(tints, owners, a_sex);  // a default head can be many races', e.g. those made from Nords
-				return;
+				PreferRaces(a_races, face, preset->modNames);
+				return true;
 			}
 		}
 
@@ -398,6 +511,8 @@ namespace
 
 		// Parts are often shared by many races, but a race's tint masks are its own
 		a_races = RacesByTints(tints, a_races, a_sex);
+		PreferRaces(a_races, face, preset->modNames);
+		return true;
 	}
 
 	// A head part's races best first: playable, then as vampiric as the player is. Its list can start with ones nobody plays,
@@ -448,12 +563,10 @@ namespace
 			const char* name  = asset ? asset->texture.file.textureName.c_str() : nullptr;
 			if (!name || !*name || tint.colour[3] <= 0.0f)
 				continue;
-			// Only where the race's mask in that place is the one the preset was made with, as RaceMenu applies it. A preset made
-			// with a tint pack this load order hasn't got names masks the race doesn't have there, and the race's own in their
-			// place, a war paint, say, would be drawn on the portrait though the preset puts nothing there
-			if (!tint.mask.empty() && fold(tint.mask) != fold(name)) {
+			// If the preset names a mask, draw it only when the race has that mask in the same slot. A missing tint pack can leave
+			// a different mask there, such as a war paint the preset never used
+			if (!tint.mask.empty() && fold(tint.mask) != fold(name))
 				continue;
-			}
 			out.masks.emplace_back(name);
 
 			FUCK::ModelRenderTintLayer layer;
@@ -488,7 +601,8 @@ namespace
 				RE::GFxValue entry, type, text, raceID;
 				if (!entries.GetElement(i, &entry) || !entry.GetMember("type", &type) || !type.IsNumber() || type.GetNumber() != kEntryRace)
 					continue;
-				if (!entry.GetMember("text", &text) || !text.IsString() || std::string_view(text.GetString()) != name || !entry.GetMember("raceID", &raceID))
+				if (!entry.GetMember("text", &text) || !text.IsString() || std::string_view(text.GetString()) != name ||
+					!entry.GetMember("raceID", &raceID) || !raceID.IsNumber())
 					continue;
 
 				// As RaceMenu's own race list does it, less the zoom it asks for
@@ -501,7 +615,6 @@ namespace
 				if (!CallGame(a_movie, "ChangeRace", { raceID.GetNumber(), -1.0 }))
 					return false;
 				a_menuInstance.SetMember("bRaceChanging", RE::GFxValue(true));
-				logger::info("Presets: switched to {} for the preset", name);
 				return true;
 			}
 		}
@@ -529,7 +642,6 @@ namespace
 			return CallGame(a_movie, callback.GetString(), { static_cast<double>(a_sex), sliderID.GetNumber() });
 		}
 
-		logger::warn("Presets: couldn't find RaceMenu's sex slider, so the preset loads as the current sex");
 		return false;
 	}
 
@@ -566,6 +678,7 @@ namespace
 void RacePresets::Initialize()
 {
 	LoadFavourites();
+	ReadInFlight();
 }
 
 bool RacePresets::ReplacesPanel() const
@@ -573,7 +686,20 @@ bool RacePresets::ReplacesPanel() const
 	return Prefs().replacePresets && SKEE64Compat::IsPresent();
 }
 
-bool RacePresets::IsWindowOpen() const
+namespace
+{
+	// The presets window can slide in after 250 ms on the tab. Pass input through for about 533 ms from tab entry
+	// so RaceMenu's fade-out has time to run
+	constexpr double kRaceMenuOut = 0.5 + 2.0 / 60.0;
+	constexpr double kWindowIn   = 0.25;
+
+	double SteadySeconds()
+	{
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+}
+
+bool RacePresets::IsOnTab() const
 {
 	// Out of the console's way, as FUCK's windows draw over the game's menus
 	auto* ui = RE::UI::GetSingleton();
@@ -582,6 +708,18 @@ bool RacePresets::IsWindowOpen() const
 
 	auto widget = RaceWidget::GetSingleton();
 	return ReplacesPanel() && widget->IsRaceMenuOpen() && !widget->IsFittingRoomOpen() && !widget->IsJournalOpen() && widget->IsVisible() && _lastMode == 1;
+}
+
+bool RacePresets::IsWindowOpen() const
+{
+	// Begin the overlay partway through the panel fade. Passing quickly through the tab skips the overlay
+	return IsOnTab() && SteadySeconds() - _onTabAt.load() >= kWindowIn;
+}
+
+bool RacePresets::IsSettling() const
+{
+	// Keep the movie advancing during the fade-out, since taking input can freeze RaceMenu's panels mid-tween
+	return IsOnTab() && SteadySeconds() - _onTabAt.load() < kRaceMenuOut;
 }
 
 // --- Race and sex ---
@@ -593,50 +731,57 @@ RacePresets::Body RacePresets::BodyOf(const std::string& a_rel)
 	return entry ? Body{ entry->races, entry->sex } : Body{};
 }
 
-bool RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch)
+RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch)
 {
-	// Waiting out the last change, at least a moment, at most a few seconds: until the player's the sex and race asked for, with a head,
-	// and RaceMenu's loading icon gone. Not for RaceMenu's set-up of its sliders after, as its timer runs late, and the load reloads
-	// them itself
+	// Give each switch at least 250 ms. Wait for the requested race and sex, a skinned head, and RaceMenu's loading flags to clear.
+	// After 6 s, a settled character can still take the preset. Leave a rebuild in progress alone. LoadFile reloads the sliders itself
 	if (a_switch.waiting) {
 		auto*        player = RE::PlayerCharacter::GetSingleton();
 		auto*        npc    = player ? player->GetActorBase() : nullptr;
 		RE::GFxValue icon, visible, changing;
-		const bool   shown        = a_menuInstance.GetMember("loadingIcon", &icon) && icon.GetMember("_visible", &visible) && visible.GetBool();
-		const bool   raceChanging = a_menuInstance.GetMember("bRaceChanging", &changing) && changing.GetBool();
+		const bool   shown        = a_menuInstance.GetMember("loadingIcon", &icon) && icon.GetMember("_visible", &visible) && visible.IsBool() && visible.GetBool();
+		const bool   raceChanging = a_menuInstance.GetMember("bRaceChanging", &changing) && changing.IsBool() && changing.GetBool();
 		const bool   sexDone      = a_body.sex < 0 || (npc && npc->IsFemale() == (a_body.sex == 1));
 		const bool   raceDone     = !a_switch.raceTried || a_body.races.empty() || (player && std::ranges::find(a_body.races, player->GetRace()) != a_body.races.end());
 		const bool   headDone     = player && player->Get3D() && player->GetFaceNodeSkinned();
-		const bool   busy         = shown || raceChanging || !sexDone || !raceDone || !headDone;
+		const bool   busy         = shown || raceChanging || !headDone;
 		const double waited       = Since(a_switch.since);
-		if (waited < kSwitchMin || (busy && waited < kSwitchMax))
-			return false;
+		if (waited < kSwitchMin || ((busy || !sexDone || !raceDone) && waited < kSwitchMax))
+			return SwitchResult::kWaiting;
+		if (busy)
+			return SwitchResult::kFailed;
+		if (!sexDone || !raceDone)
+			logger::warn("Presets: RaceMenu settled on a different race or sex than requested");
 		a_switch.waiting = false;
 	}
 
 	auto* player = RE::PlayerCharacter::GetSingleton();
 	auto* base   = player ? player->GetActorBase() : nullptr;
 	if (!base)
-		return true;
+		return SwitchResult::kFailed;
 
 	if (!a_switch.sexTried && a_body.sex >= 0 && base->IsFemale() != (a_body.sex == 1)) {
 		a_switch.sexTried = true;
 		if (ChangeSex(a_movie, a_menuInstance, a_body.sex)) {
 			a_switch.waiting = true;
 			a_switch.since   = std::chrono::steady_clock::now();
-			return false;
+			return SwitchResult::kWaiting;
 		}
+		logger::warn("Presets: couldn't switch to the preset's sex, keeping the current sex");
 	}
 
 	if (!a_switch.raceTried && !a_body.races.empty()) {
 		a_switch.raceTried = true;
-		if (ChangeRace(a_movie, a_menuInstance, a_body.races)) {
-			a_switch.waiting = true;
-			a_switch.since   = std::chrono::steady_clock::now();
-			return false;
+		if (std::ranges::find(a_body.races, player->GetRace()) == a_body.races.end()) {
+			if (ChangeRace(a_movie, a_menuInstance, a_body.races)) {
+				a_switch.waiting = true;
+				a_switch.since   = std::chrono::steady_clock::now();
+				return SwitchResult::kWaiting;
+			}
+			logger::warn("Presets: couldn't switch to a race for the preset, keeping the current race");
 		}
 	}
-	return true;
+	return SwitchResult::kReady;
 }
 
 // --- Files ---
@@ -654,8 +799,8 @@ void RacePresets::Scan()
 			if (!it->is_regular_file(ec) || Lower(it->path().extension().string()) != ".jslot")
 				continue;
 
-			// Its last few names, as deep as the walk went. fs::relative resolves the file to where it really is, which under a mod
-			// manager is the mod's own folder, so it would climb out of the presets folder to get there
+			// Build the preset path from the directory walk. fs::relative can resolve a link into the mod's own folder,
+			// outside the presets tree the game sees
 			fs::path rel;
 			auto     part = it->path().end();
 			for (int i = 0; i <= it.depth() && part != it->path().begin(); ++i)
@@ -672,6 +817,12 @@ void RacePresets::Scan()
 			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >= entry.fileTime;  // remade once edited
 			found.push_back(std::move(entry));
 		}
+	}
+
+	{
+		std::scoped_lock lock(_lock);
+		for (auto& entry : found)
+			entry.crashed = _crashed.contains(Lower(entry.rel));
 	}
 
 	// The top folder first, then folders and names as a file list sorts them
@@ -692,6 +843,7 @@ void RacePresets::Scan()
 			entry.imageAsked     = old->imageAsked;
 			entry.portraitFailed = old->portraitFailed;
 			entry.read           = old->read;
+			entry.bodyRead       = old->bodyRead;
 			entry.mods           = std::move(old->mods);
 			entry.missingMods    = std::move(old->missingMods);
 			entry.headParts      = old->headParts;
@@ -699,6 +851,7 @@ void RacePresets::Scan()
 			entry.sliders        = old->sliders;
 			entry.races          = std::move(old->races);
 			entry.sex            = old->sex;
+			entry.damaged        = old->damaged;
 		}
 	}
 	_entries = std::move(found);
@@ -715,14 +868,29 @@ void RacePresets::LoadFavourites()
 	ini.GetAllKeys("Favourites", keys);
 	for (const auto& key : keys)
 		_favourites.insert(Lower(key.pItem));
+
+	CSimpleIniA::TNamesDepend skips;
+	ini.GetAllKeys("PortraitSkips", skips);
+	for (const auto& key : skips)
+		_crashed.insert(Lower(key.pItem));
+
+	_cardColumns = std::clamp(static_cast<int>(ini.GetLongValue("View", "Columns", 4)), 3, 7);
+	_sort        = std::clamp(static_cast<int>(ini.GetLongValue("View", "Sort", kSortName)), static_cast<int>(kSortName), static_cast<int>(kSortSex));
 }
 
+// The whole file: favourites, portraits skipped after a crash, and how the cards are shown
 void RacePresets::SaveFavourites() const
 {
 	CSimpleIniA ini;
 	ini.SetUnicode();
 	for (const auto& rel : _favourites)
 		ini.SetBoolValue("Favourites", rel.c_str(), true);
+	for (const auto& rel : _crashed)
+		ini.SetBoolValue("PortraitSkips", rel.c_str(), true);
+	if (_cardColumns != 4)
+		ini.SetLongValue("View", "Columns", _cardColumns);
+	if (_sort != kSortName)
+		ini.SetLongValue("View", "Sort", _sort);
 
 	std::error_code ec;
 	fs::create_directories(ConfigDir(), ec);
@@ -743,16 +911,52 @@ RacePresets::Entry* RacePresets::Find(const std::string& a_rel)
 	return it != _entries.end() ? &*it : nullptr;
 }
 
+// A race as Khajiit, Argonian or of the rest, by its name or that of the race its armour is made for, as a custom race made from
+// one of them takes its armour from it
+RacePresets::Kind RacePresets::KindOf(RE::TESRace* a_race)
+{
+	for (auto* race : { a_race, a_race ? a_race->armorParentRace : nullptr }) {
+		const char*       edid = race ? race->GetFormEditorID() : nullptr;
+		const std::string id   = Lower(edid ? edid : "");
+		if (id.find("khajiit") != std::string::npos)
+			return Kind::kKhajiit;
+		if (id.find("argonian") != std::string::npos)
+			return Kind::kArgonian;
+	}
+	return Kind::kOther;
+}
+
+bool RacePresets::SuitsHost(const Entry& a_entry) const
+{
+	// The player's sex, and Khajiit, Argonian or the rest as they are. One not read yet waits, and one that can't be told shows
+	if (!a_entry.bodyRead && !a_entry.read)
+		return false;
+	if (a_entry.sex >= 0 && _hostSex >= 0 && a_entry.sex != _hostSex)
+		return false;
+	return a_entry.races.empty() || !a_entry.races.front() || KindOf(a_entry.races.front()) == _hostKind;
+}
+
 bool RacePresets::Matches(const Entry& a_entry) const
 {
+	if (_hosted && !SuitsHost(a_entry))
+		return false;
 	if (_favouritesOnly && !_favourites.contains(Lower(a_entry.rel)))
+		return false;
+	if (!_hosted && _filterSex >= 0 && a_entry.sex != _filterSex)
+		return false;
+
+	// By the race it's likeliest for, as one made for a race mod's lookalike lists the original too. For a host, only when a race asked
+	// for suits the player, as RaceMenu's choice may be of others
+	const bool racesApply = !_filterRaces.empty() &&
+	                        (!_hosted || std::ranges::any_of(_filterRaces, [&](RE::TESRace* a_race) { return a_race && KindOf(a_race) == _hostKind; }));
+	if (racesApply && (a_entry.races.empty() || !_filterRaces.contains(a_entry.races.front())))
 		return false;
 	return _search.empty() || Lower(a_entry.rel).find(Lower(_search)) != std::string::npos;
 }
 
 std::size_t RacePresets::CountMissingPortraits() const
 {
-	return static_cast<std::size_t>(std::ranges::count_if(_entries, [](const Entry& e) { return !e.hasPortrait && !e.portraitFailed; }));
+	return static_cast<std::size_t>(std::ranges::count_if(_entries, [](const Entry& e) { return !e.hasPortrait && !e.portraitFailed && !e.crashed && !e.damaged; }));
 }
 
 // --- The movie ---
@@ -786,10 +990,18 @@ void RacePresets::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuIn
 
 void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode)
 {
+	if (RaceWidget::GetSingleton()->IsJournalOpen()) {
+		_searchActive = false;
+		return;
+	}
+
+	if (a_mode == 1 && _lastMode != 1)
+		_onTabAt = SteadySeconds();
 	_lastMode = a_mode;
 
-	// RaceMenu's panel edge, measured while its slider list is on screen, so this panel can match its width, themes included
-	if (a_mode == 0)
+	// RaceMenu's panel edge, measured while its slider list is on screen, so this panel can match its width, themes included. Not while
+	// the part picker has it out of the way or it's sliding back, as it would measure part way
+	if (a_mode == 0 && !RacePartPicker::GetSingleton()->HoldsSliderPanel())
 		RaceCamera::GetSingleton()->MeasureSliderPanelEdge();
 
 	// The setting flipped while on the tab, so RaceMenu's panel comes back or goes
@@ -803,24 +1015,63 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		}
 	}
 
+	// LT and RT step RaceMenu's tabs as they would, as this panel holds the pad and RaceMenu doesn't see them
+	int tabStep = 0;
+	{
+		std::scoped_lock lock(_lock);
+		tabStep = std::exchange(_tabStepAsk, 0);
+	}
+	if (tabStep != 0) {
+		RE::GFxValue modeSelect;
+		if (a_menuInstance.GetMember("modeSelect", &modeSelect) && modeSelect.IsObject())
+			modeSelect.Invoke(tabStep > 0 ? "nextCategory" : "previousCategory", nullptr, nullptr, 0);
+	}
+
 	const bool open = IsWindowOpen();
 	if (open && !_wasOpen) {
-		_scanAsk  = true;
 		_autoHeld = false;
+		std::scoped_lock lock(_lock);
+		_scanAsk      = true;
+		_tabStepsFrom = -1.0;
 	}
 	_wasOpen = open;
 
 	// Read each update, as the game turns its character creation off on its own time
 	_raceSexSafe = RaceSexSafe(a_menuInstance);
 
-	// Made on whichever tab, as nothing on screen changes
+	// Keep portrait jobs moving on any tab. The copies and their renders stay off screen
 	StepPortraits();
 
-	// The face framed while the window's open, as RaceMenu moves its camera for every change of race and sex, and out for one sex and
-	// not back for the other
-	RaceCamera::GetSingleton()->SetFaceFraming(open);
+	// Frame the face while the Presets tab is active, including the fade-in. RaceMenu can move its camera during a race or sex change
+	RaceCamera::GetSingleton()->SetFaceFraming(IsOnTab());
+
+	// Hide racePanel and the bottom bars when RaceMenu shows them again or leaves a fade running after a quick tab change.
+	// Skip killTweensOf on a tab-step update so the destination tab's new fade-in can run
+	if (open && tabStep == 0) {
+		RE::GFxValue tweens;
+		const bool   haveTweens = a_movie && a_movie->GetVariable(&tweens, "_global.com.greensock.TweenLite") && tweens.IsObject();
+		RE::GFxValue clips[5];
+		a_menuInstance.GetMember("racePanel", &clips[0]);
+		a_menuInstance.GetMember("bottomBar", &clips[1]);
+		constexpr const char* kEditors[] = { "presetEditor", "cameraEditor", "vertexEditor" };
+		for (std::size_t i = 0; i < std::size(kEditors); ++i) {
+			RE::GFxValue editor;
+			if (a_menuInstance.GetMember(kEditors[i], &editor) && editor.IsObject())
+				editor.GetMember("bottomBar", &clips[i + 2]);
+		}
+		for (auto& clip : clips) {
+			RE::GFxValue visible;
+			if (!clip.IsDisplayObject() || !clip.GetMember("_visible", &visible) || !visible.IsBool() || !visible.GetBool())
+				continue;
+			if (haveTweens)
+				tweens.Invoke("killTweensOf", nullptr, &clip, 1);
+			clip.SetMember("_visible", RE::GFxValue(false));
+			clip.SetMember("_alpha", RE::GFxValue(0.0));
+		}
+	}
 
 	if (!open) {
+		_searchActive = false;
 		if (_pendingLoad || _framingHeldUntil >= 0.0)
 			RaceCamera::GetSingleton()->HoldFraming(false);
 		_pendingLoad.reset();
@@ -829,7 +1080,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	}
 
 	bool                       scan = false;
-	std::optional<std::string> load, save;
+	std::optional<std::string> load, save, duplicate, remove, retry;
+	std::optional<std::pair<std::string, std::string>> rename;
 	bool                       remake = false;
 	{
 		std::scoped_lock lock(_lock);
@@ -837,6 +1089,46 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		load      = std::exchange(_loadAsk, std::nullopt);
 		save      = std::exchange(_saveAsk, std::nullopt);
 		remake    = std::exchange(_remakeAsk, false);
+		duplicate = std::exchange(_duplicateAsk, std::nullopt);
+		remove    = std::exchange(_deleteAsk, std::nullopt);
+		retry     = std::exchange(_retryAsk, std::nullopt);
+		rename    = std::exchange(_renameAsk, std::nullopt);
+	}
+
+	if (rename) {
+		if (const auto renamed = RenamePreset(rename->first, rename->second))
+			Note(std::format("{} {}", "$RACE_PresetRenamed"_T, fs::path(*renamed).stem().string()), false);
+		else
+			Note(std::format("{} {}", "$RACE_PresetRenameFailed"_T, fs::path(rename->first).stem().string()), true);
+		scan = true;
+	}
+
+	// A portrait skipped after a crash, tried again by hand: next, alone if nothing else is being made
+	if (retry) {
+		std::scoped_lock lock(_lock);
+		_crashed.erase(Lower(*retry));
+		SaveFavourites();
+		if (auto* entry = Find(*retry)) {
+			entry->crashed        = false;
+			entry->portraitFailed = false;
+			entry->hasPortrait    = false;
+		}
+		if (!_portraits.running) {
+			_portraits         = {};
+			_portraits.running = true;
+		}
+		_portraits.queue.push_back(*retry);  // done from the back, so next
+		++_portraits.total;
+	}
+
+	// From a card's right-click menu. The list's read again after either, the copy chosen
+	if (duplicate) {
+		RunDuplicate(*duplicate, true);
+		scan = true;
+	}
+	if (remove) {
+		RunDelete(*remove);
+		scan = true;
 	}
 
 	if (scan) {
@@ -849,31 +1141,43 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_pendingLoad = PendingLoad{ *load, _raceSexSafe && Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
 		_framingHeldUntil = -1.0;
-		logger::info("Camera log: load asked for {}", *load);  // temporary
 	}
-	// No new portrait copies while a load's under way and a while after, as RaceMenu finishes it through its scripts, its hair
-	// colour and tints coming late, and at random, while a copy's load has the script engine busy
+	// Keep new copies on hold through the load and for kLoadHold afterwards. A copy's Papyrus work can delay
+	// RaceMenu's tint and hair colour updates on the player
 	if (_pendingLoad) {
 		std::scoped_lock lock(_lock);
 		_holdCopiesUntil = _clock + kLoadHold;
 	}
-	// Not while a portrait copy's being dressed or built: RaceMenu's load on the player crashed in the game's race menu with one under
-	// way. New ones are held above, so those under way finish in a moment
+	// Wait for copies to finish dressing and building before loading onto the player. Overlapping those steps crashed RaceMenu.
+	// A copy can still finish its off-screen render while the player loads
 	const bool copyBusy = std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step != Step::kIdle && a_copy.step != Step::kDraw; });
-	if (_pendingLoad && !copyBusy && StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change)) {
-		logger::info("Camera log: switched, loading");  // temporary
-		LoadPreset(a_movie, a_menuInstance, _pendingLoad->rel);
-		_pendingLoad.reset();
-		_framingHeldUntil = _clock + kFramingHoldMax;
-		_framingLoadedAt  = _clock;
-		_framingStillFor  = 0.0;
-		_framingRebuilt   = false;
-		auto* player      = RE::PlayerCharacter::GetSingleton();
-		_framingModel     = player ? player->Get3D(false) : nullptr;
+	if (_pendingLoad && !copyBusy) {
+		const auto result = StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change);
+		if (result != SwitchResult::kWaiting) {
+			const auto rel = std::move(_pendingLoad->rel);
+			_pendingLoad.reset();
+
+			if (result == SwitchResult::kFailed) {
+				logger::warn("Presets: couldn't load {} because the character wasn't ready", rel);
+				Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, fs::path(rel).stem().string()), true);
+				RaceCamera::GetSingleton()->HoldFraming(false);
+			} else if (LoadPreset(a_movie, a_menuInstance, rel)) {
+				_framingHeldUntil = _clock + kFramingHoldMax;
+				_framingLoadedAt  = _clock;
+				_framingStillFor  = 0.0;
+				_framingRebuilt   = false;
+				auto* player      = RE::PlayerCharacter::GetSingleton();
+				_framingModel     = player ? player->Get3D(false) : nullptr;
+				const auto* head  = _framingModel ? _framingModel->GetObjectByName("NPC Head [Head]") : nullptr;
+				_framingHeadAt    = head ? head->world.translate : RE::NiPoint3{};
+			} else {
+				RaceCamera::GetSingleton()->HoldFraming(false);
+			}
+		}
 	}
 
-	// Let go once the model's been rebuilt for the load and its head's held still, posed, so the framing moves onto it once, or
-	// after a while regardless. Not on stillness alone, as the head's still in the moment before the rebuild
+	// Wait for the rebuilt head to hold still before moving the camera onto it. The old head can look still before rebuilding starts.
+	// Allow for loads that keep the same model, and release at kFramingHoldMax even if the head is still moving
 	if (_framingHeldUntil >= 0.0 && !_pendingLoad) {
 		auto*       player = RE::PlayerCharacter::GetSingleton();
 		auto*       model  = player ? player->Get3D(false) : nullptr;
@@ -884,7 +1188,6 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_framingHeadAt     = at;
 		const double since = _clock - _framingLoadedAt;
 		if (((_framingRebuilt || since >= kFramingNoRebuild) && since >= kFramingSettle && _framingStillFor >= kFramingStill) || _clock >= _framingHeldUntil) {
-			logger::info("Camera log: letting go {:.2f}s after the load, rebuilt {}", since, _framingRebuilt);  // temporary
 			RaceCamera::GetSingleton()->HoldFraming(false);
 			_framingHeldUntil = -1.0;
 		}
@@ -909,14 +1212,21 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 void RacePresets::OnRaceMenuClose()
 {
+	RaceCamera::GetSingleton()->HoldFraming(false);
+
 	std::scoped_lock lock(_lock);
 	StopPortraits();
 
-	// What's left is deleted once RaceMenu's work on it has run, on the game's thread, as the movie updates have stopped
+	_pendingLoad.reset();
+	_loadAsk.reset();
+	_searchActive = false;
+	_framingHeldUntil = -1.0;
+
+	// Movie updates stop on close, so let the copies have their grace period and delete them on the game's thread
 	std::thread([] {
 		std::this_thread::sleep_for(kLetGoAfter);
 		if (auto* tasks = SKSE::GetTaskInterface())
-			tasks->AddTask([] { DeleteDone(true); });
+			tasks->AddTask([] { DeleteDone(); });
 	}).detach();
 
 	for (auto& entry : _entries) {
@@ -944,8 +1254,8 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 		const bool ok = CallCharGen(a_movie, "ReadPreset", std::format("{}\\{}", kPresetsDir, rel), &out);
 
 		std::vector<RE::TESRace*> races;
-		int                       sex = -1;
-		ReadBody(fs::path(kPresetsDir) / rel, races, sex);
+		int                       sex     = -1;
+		const bool                damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex);
 
 		std::vector<std::string> mods, missing;
 		if (ok) {
@@ -973,6 +1283,7 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 			entry->sliders     = ok ? ArraySize(out, "morphs") : 0;
 			entry->races       = std::move(races);
 			entry->sex         = sex;
+			entry->damaged     = damaged;
 		}
 	}
 }
@@ -990,8 +1301,8 @@ namespace
 	// with Papyrus busy. Its load sets the tints too, but its slider reload sets the race's back
 	void ApplyLook(const fs::path& a_file)
 	{
-		auto* player = RE::PlayerCharacter::GetSingleton();
-		auto* base   = player ? player->GetActorBase() : nullptr;
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		auto*      base   = player ? player->GetActorBase() : nullptr;
 		const auto preset = ReadJslot(a_file);
 		if (!base || !preset)
 			return;
@@ -1012,7 +1323,7 @@ namespace
 
 		// The hair colour on RaceMenu's own colour form when the player wears it, else on one of ours until its script puts its own on
 		if (const auto colour = preset->actor.hairColor; colour && base->headRelatedData) {
-			auto*      current  = base->headRelatedData->hairColor;
+			auto*       current = base->headRelatedData->hairColor;
 			const auto* file    = current ? current->GetFile(0) : nullptr;
 			const bool  theirs  = file && Lower(std::string(file->GetFilename())).starts_with("racemenu");
 			static RE::BGSColorForm* own = [] {
@@ -1020,10 +1331,7 @@ namespace
 				return colors ? colors->Create() : nullptr;
 			}();
 			if (auto* form = theirs ? current : own) {
-				form->color.red   = static_cast<std::uint8_t>((*colour >> 16) & 0xFF);
-				form->color.green = static_cast<std::uint8_t>((*colour >> 8) & 0xFF);
-				form->color.blue  = static_cast<std::uint8_t>(*colour & 0xFF);
-				form->color.alpha = 0xFF;
+				SetColour(form, *colour);
 				base->headRelatedData->hairColor = form;
 			}
 			SendModEvent("RSM_HairColorChange", std::to_string(*colour));
@@ -1039,15 +1347,14 @@ bool RacePresets::LoadFile(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstan
 	if (!CallCharGen(a_movie, "LoadPreset", a_dataPath, &data))
 		return false;
 
-	// RaceMenu's follow-up done here rather than by its own, which has its scripts save the tints, then half a second on, on its timer,
-	// reloads the sliders and has them load the tints back. Its timer runs late, and its scripts later still with Papyrus busy, so the
-	// tints from before could be saved and put back over the preset's. Its sculpt history dropped, as it does
+	// Run RaceMenu's follow-up here. Its delayed slider reload and Papyrus tint requests can save the old tints and restore them
+	// over the preset. Clear the sculpt history through vertexEditor.unloadAssets, as RaceMenu does
 	RE::GFxValue vertexEditor;
 	if (a_menuInstance.GetMember("vertexEditor", &vertexEditor))
 		vertexEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
 
-	// The sliders reloaded now, which also rebuilds the model, then the preset's tints and hair colour put on, as the reload sets the
-	// race's. Its scripts then save those and load them back, which refreshes the makeup lists and the face's tint
+	// ReloadSliders rebuilds the model and can restore the race's colours. Apply the preset's look afterwards, then queue
+	// RSM_RequestTintSave and RSM_RequestTintLoad to refresh the makeup list and face tint
 	RE::GFxValue charGen;
 	if (GetCharGen(a_movie, charGen))
 		charGen.Invoke("ReloadSliders", nullptr, nullptr, 0);
@@ -1062,28 +1369,30 @@ bool RacePresets::LoadPreset(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInst
 	const auto name = fs::path(a_rel).stem().string();
 	const bool ok   = LoadFile(a_movie, a_menuInstance, std::format("{}\\{}", kPresetsDir, a_rel));
 
-	std::scoped_lock lock(_lock);
-	_status    = ok ? std::format("{} {}", "$RACE_PresetLoaded"_T, name) : std::format("{} {}", "$RACE_PresetLoadFailed"_T, name);
-	_statusBad = !ok;
-	if (!ok)
+	// A load shows for itself, so only a failure's noted
+	if (!ok) {
 		logger::warn("Presets: couldn't load {}", a_rel);
+		Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, name), true);
+	}
 	return ok;
 }
 
 bool RacePresets::SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name)
 {
-	auto rel = a_name;
-	std::ranges::replace(rel, '/', '\\');
-	if (Lower(fs::path(rel).extension().string()) != ".jslot")
-		rel += ".jslot";
+	const auto path = PresetRelPath(a_name);
+	if (!path) {
+		Note(std::format("{} {}", "$RACE_PresetSaveFailed"_T, a_name), true);
+		return false;
+	}
+	const auto& rel = *path;
 
 	std::error_code ec;
 	fs::create_directories(fs::path(kPresetsDir) / fs::path(rel).parent_path(), ec);
 	const bool ok = CallCharGen(a_movie, "SavePreset", std::format("{}\\{}", kPresetsDir, rel), nullptr);
 
+	Note(std::format("{} {}", ok ? "$RACE_PresetSaved"_T : "$RACE_PresetSaveFailed"_T, a_name), !ok);
+
 	std::scoped_lock lock(_lock);
-	_status    = ok ? std::format("{} {}", "$RACE_PresetSaved"_T, a_name) : std::format("{} {}", "$RACE_PresetSaveFailed"_T, a_name);
-	_statusBad = !ok;
 	if (ok) {
 		_selected = rel;
 		_saveName.clear();
@@ -1091,11 +1400,151 @@ bool RacePresets::SavePreset(RE::GFxMovieView* a_movie, const std::string& a_nam
 	return ok;
 }
 
+std::optional<std::string> RacePresets::DuplicatePreset(const std::string& a_rel)
+{
+	const fs::path rel{ a_rel };
+	const fs::path source = fs::path(kPresetsDir) / rel;
+
+	// "Name (2)", or the next number free, counting on from a copy's own number rather than adding another
+	std::string stem = rel.stem().string();
+	if (const auto open = stem.rfind(" ("); open != std::string::npos && stem.ends_with(')') && open + 2 < stem.size() - 1 &&
+		std::ranges::all_of(stem.substr(open + 2, stem.size() - open - 3), [](unsigned char c) { return std::isdigit(c); }))
+		stem.erase(open);
+
+	std::error_code ec;
+	fs::path        copy;
+	for (int n = 2; n < 1000; ++n) {
+		const auto candidate = rel.parent_path() / std::format("{} ({}){}", stem, n, rel.extension().string());
+		if (!fs::exists(fs::path(kPresetsDir) / candidate, ec)) {
+			copy = candidate;
+			break;
+		}
+	}
+	if (copy.empty() || !fs::copy_file(source, fs::path(kPresetsDir) / copy, ec) || ec) {
+		logger::warn("Presets: couldn't duplicate {}: {}", a_rel, ec.message());
+		return std::nullopt;
+	}
+
+	// Its portrait too, so it isn't made again. Copied with its time, which stays newer than the copied preset's
+	const auto portrait = PortraitPath(a_rel);
+	if (fs::exists(portrait, ec)) {
+		const fs::path target{ PortraitPath(copy.string()) };
+		fs::create_directories(target.parent_path(), ec);
+		fs::copy_file(portrait, target, fs::copy_options::overwrite_existing, ec);
+	}
+	logger::info("Presets: duplicated {} as {}", a_rel, copy.string());
+	return copy.string();
+}
+
+bool RacePresets::DeletePreset(const std::string& a_rel)
+{
+	std::error_code ec;
+	const auto      path = fs::absolute(fs::path(kPresetsDir) / a_rel, ec);
+	if (ec || !fs::exists(path, ec))
+		return false;
+
+	// The shell's delete with undo allowed is the Recycle Bin. The list of files ends with a second null
+	std::wstring from = path.wstring();
+	from.push_back(L'\0');
+	SHFILEOPSTRUCTW op{};
+	op.wFunc  = FO_DELETE;
+	op.pFrom  = from.c_str();
+	op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+	if (::SHFileOperationW(&op) != 0 || op.fAnyOperationsAborted || fs::exists(path, ec)) {
+		logger::warn("Presets: couldn't move {} to the Recycle Bin", a_rel);
+		return false;
+	}
+
+	fs::remove(PortraitPath(a_rel), ec);
+	{
+		std::scoped_lock lock(_lock);
+		if (_favourites.erase(Lower(a_rel)))
+			SaveFavourites();
+		if (_selected == a_rel)
+			_selected.clear();
+	}
+	logger::info("Presets: moved {} to the Recycle Bin", a_rel);
+	return true;
+}
+
+void RacePresets::RunDuplicate(const std::string& a_rel, bool a_choose)
+{
+	const auto copy = DuplicatePreset(a_rel);
+	if (!copy) {
+		Note(std::format("{} {}", "$RACE_PresetDuplicateFailed"_T, fs::path(a_rel).stem().string()), true);
+		return;
+	}
+	if (a_choose) {
+		std::scoped_lock lock(_lock);
+		_selected = *copy;
+	}
+	Note(std::format("{} {}", "$RACE_PresetDuplicated"_T, fs::path(*copy).stem().string()), false);
+}
+
+void RacePresets::RunDelete(const std::string& a_rel)
+{
+	const bool deleted = DeletePreset(a_rel);
+	Note(std::format("{} {}", deleted ? "$RACE_PresetDeleted"_T : "$RACE_PresetDeleteFailed"_T, fs::path(a_rel).stem().string()), !deleted);
+}
+
+std::optional<std::string> RacePresets::RenamePreset(const std::string& a_rel, const std::string& a_name)
+{
+	const auto path = PresetRelPath(a_name);
+	if (!path)
+		return std::nullopt;
+
+	const auto& rel = *path;
+	if (rel == a_rel)
+		return a_rel;
+
+	std::error_code ec;
+	const fs::path  from = fs::path(kPresetsDir) / a_rel;
+	const fs::path  to   = fs::path(kPresetsDir) / rel;
+	// Taken, unless it's this one with its letters' case changed
+	if (fs::exists(to, ec) && Lower(rel) != Lower(a_rel)) {
+		logger::warn("Presets: couldn't rename {} to {}, which is taken", a_rel, rel);
+		return std::nullopt;
+	}
+	fs::create_directories(to.parent_path(), ec);
+	fs::rename(from, to, ec);
+	if (ec) {
+		logger::warn("Presets: couldn't rename {} to {}: {}", a_rel, rel, ec.message());
+		return std::nullopt;
+	}
+
+	// Its portrait along with it, so it isn't made again
+	const fs::path portrait{ PortraitPath(a_rel) };
+	if (fs::exists(portrait, ec)) {
+		const fs::path target{ PortraitPath(rel) };
+		fs::create_directories(target.parent_path(), ec);
+		fs::rename(portrait, target, ec);
+	}
+
+	{
+		std::scoped_lock lock(_lock);
+		if (_favourites.erase(Lower(a_rel)))
+			_favourites.insert(Lower(rel));
+		if (_crashed.erase(Lower(a_rel)))
+			_crashed.insert(Lower(rel));
+		SaveFavourites();
+		_selected = rel;
+	}
+	logger::info("Presets: renamed {} to {}", a_rel, rel);
+	return rel;
+}
+
+void RacePresets::Note(std::string a_text, bool a_bad)
+{
+	std::scoped_lock lock(_lock);
+	_saveNote    = std::move(a_text);
+	_saveNoteBad = a_bad;
+	_saveNoteAt  = FUCK::GetTime();
+}
+
 // --- Portraits ---
 
 namespace
 {
-
 	RE::NiAVObject* FaceOf(RE::TESObjectREFR* a_ref)
 	{
 		auto* actor = a_ref ? a_ref->As<RE::Actor>() : nullptr;
@@ -1123,7 +1572,7 @@ namespace
 		return found;
 	}
 
-	// Whether every shape's textures have arrived, as the game loads them after the model
+	// Check the face's diffuse and normal textures, which can reach the renderer after the model
 	bool TexturesReady(RE::NiAVObject* a_face)
 	{
 		const auto ready = [](RE::NiSourceTexture* a_texture) {
@@ -1143,19 +1592,45 @@ namespace
 	}
 }
 
+namespace
+{
+	enum class PortraitResult : std::uint32_t
+	{
+		kWaiting,
+		kMade,
+		kFailed
+	};
+
+	std::uint64_t PackPortraitResult(std::uint32_t a_job, PortraitResult a_result)
+	{
+		return (static_cast<std::uint64_t>(a_job) << 32) | static_cast<std::uint32_t>(a_result);
+	}
+
+	PortraitResult ReadPortraitResult(std::uint64_t a_packed)
+	{
+		return static_cast<PortraitResult>(static_cast<std::uint32_t>(a_packed));  // low 32 bits hold the result
+	}
+
+	bool ReportPortraitResult(std::atomic<std::uint64_t>& a_result, std::uint32_t a_job, bool a_ok)
+	{
+		auto waiting = PackPortraitResult(a_job, PortraitResult::kWaiting);
+		return a_result.compare_exchange_strong(waiting, PackPortraitResult(a_job, a_ok ? PortraitResult::kMade : PortraitResult::kFailed));
+	}
+}
+
 void RacePresets::OnDressed(std::uint32_t a_job, bool a_ok)
 {
 	for (auto& copy : _copies) {
-		if (copy.job == a_job)
-			copy.dressed = a_ok ? 1 : -1;
+		if (ReportPortraitResult(copy.dressed, a_job, a_ok))
+			break;
 	}
 }
 
 void RacePresets::OnDrawn(std::uint32_t a_job, bool a_ok)
 {
 	for (auto& copy : _copies) {
-		if (copy.job == a_job)
-			copy.drawn = a_ok ? 1 : -1;
+		if (ReportPortraitResult(copy.drawn, a_job, a_ok))
+			break;
 	}
 }
 
@@ -1221,16 +1696,12 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 
 	// The preset's hair colour, set here as RaceMenu's load onto the copy leaves its colour form black. The player's own when the
 	// preset has none
-	if (const auto colour = ReadHairColour(fs::path(kPresetsDir) / a_entry.rel)) {
-		hair->color.red   = static_cast<std::uint8_t>((*colour >> 16) & 0xFF);
-		hair->color.green = static_cast<std::uint8_t>((*colour >> 8) & 0xFF);
-		hair->color.blue  = static_cast<std::uint8_t>(*colour & 0xFF);
-		hair->color.alpha = 0xFF;
-	} else if (base->headRelatedData && base->headRelatedData->hairColor) {
+	if (const auto colour = ReadHairColour(fs::path(kPresetsDir) / a_entry.rel))
+		SetColour(hair, *colour);
+	else if (base->headRelatedData && base->headRelatedData->hairColor)
 		hair->color = base->headRelatedData->hairColor->color;
-	}
 
-	// Its hair colour and face texture of its own, as the copy shares the player's, which would be written over otherwise
+	// Give the copy its own head data and hair colour form. Carry over the player's face-details pointer as a starting texture
 	head->faceDetails    = base->headRelatedData ? base->headRelatedData->faceDetails : nullptr;
 	head->hairColor      = hair;
 	npc->headRelatedData = head;
@@ -1245,13 +1716,20 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 	else if (a_entry.sex == 0)
 		npc->actorData.actorBaseFlags.reset(RE::ACTOR_BASE_DATA::Flag::kFemale);
 
-	// Placed disabled, so it's dressed before its model's built: the model's then built once, wearing the preset, as a rebuild
-	// afterwards never comes for an actor out of sight
-	a_copy.ref  = player->PlaceObjectAtMe(npc, true);
+	// PlaceObjectAtMe's flag is forcePersist. Check how the reference came back and keep it disabled while RaceMenu dresses it
+	a_copy.ref  = player->PlaceObjectAtMe(npc, false);
 	a_copy.hair = hair;
 	auto* actor = a_copy.ref ? a_copy.ref->As<RE::Actor>() : nullptr;
 	if (!actor)
 		return false;
+
+	const bool disabled = a_copy.ref->IsDisabled();
+	static bool loggedPlacement = false;
+	if (!std::exchange(loggedPlacement, true))
+		logger::info("Presets: portrait copy placed with forcePersist=false (disabled={}, 3D loaded={})", disabled, a_copy.ref->Is3DLoaded());
+	if (!disabled)
+		a_copy.ref->Disable();
+
 	KeepBare(actor);
 	a_copy.ref->SetPosition(player->GetPosition() - RE::NiPoint3{ 0.0f, 0.0f, kCopyDepth });
 	actor->EnableAI(false);
@@ -1268,7 +1746,8 @@ void RacePresets::RemoveCopy(Copy& a_copy)
 	a_copy.hair = nullptr;
 	a_copy.rel.clear();
 	a_copy.step = Step::kIdle;
-	a_copy.job  = ++_lastJob;  // any answer still on its way is for a portrait that's gone
+	a_copy.dressed = 0;  // answers still on their way belong to a portrait that's gone
+	a_copy.drawn   = 0;
 }
 
 void RacePresets::StopPortraits()
@@ -1276,6 +1755,48 @@ void RacePresets::StopPortraits()
 	for (auto& copy : _copies)
 		RemoveCopy(copy);
 	_portraits = {};
+	WriteInFlight();
+}
+
+void RacePresets::WriteInFlight() const
+{
+	std::error_code ec;
+	std::string     text;
+	for (const auto& copy : _copies) {
+		if (copy.step != Step::kIdle && !copy.rel.empty())
+			text += copy.rel + "\n";
+	}
+	if (text.empty()) {
+		fs::remove(InFlightPath(), ec);
+		return;
+	}
+	fs::create_directories(ConfigDir(), ec);
+	std::ofstream out(InFlightPath(), std::ios::binary | std::ios::trunc);
+	out << text;
+}
+
+void RacePresets::ReadInFlight()
+{
+	// Several are made at once, so which one took the game down isn't known: each is skipped, and can be tried again by hand
+	std::ifstream in(InFlightPath(), std::ios::binary);
+	if (!in)
+		return;
+	std::string line;
+	bool        any = false;
+	while (std::getline(in, line)) {
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		if (!line.empty()) {
+			_crashed.insert(Lower(line));
+			logger::warn("Presets: the game went down while making the portrait for {}, so portraits skip it", line);
+			any = true;
+		}
+	}
+	in.close();
+	std::error_code ec;
+	fs::remove(InFlightPath(), ec);
+	if (any)
+		SaveFavourites();
 }
 
 void RacePresets::StartPortraits(bool a_remake)
@@ -1284,8 +1805,9 @@ void RacePresets::StartPortraits(bool a_remake)
 	std::scoped_lock lock(_lock);
 	if (_portraits.running)
 		return;
+	// Not one the game went down making, until it's tried again by hand, nor one that can't be read
 	for (const auto& entry : _entries) {
-		if (a_remake || (!entry.hasPortrait && !entry.portraitFailed))
+		if (!entry.crashed && !entry.damaged && (a_remake || (!entry.hasPortrait && !entry.portraitFailed)))
 			_portraits.queue.push_back(entry.rel);
 	}
 	if (_portraits.queue.empty())
@@ -1308,13 +1830,14 @@ void RacePresets::FinishCopy(Copy& a_copy, bool a_made)
 	if (!a_made)
 		logger::warn("Presets: couldn't make a portrait for {} (stuck {})", a_copy.rel, static_cast<int>(a_copy.step));
 	RemoveCopy(a_copy);
+	WriteInFlight();
 }
 
 void RacePresets::StepPortraits()
 {
 	// Held throughout, as the window reads the progress
 	std::scoped_lock lock(_lock);
-	DeleteDone(false);
+	DeleteDone();
 
 	// The clock moves by the frame, at most a little, so a pause in the game isn't counted against a copy
 	const auto now = std::chrono::steady_clock::now();
@@ -1350,16 +1873,21 @@ void RacePresets::StepCopy(Copy& a_copy)
 	switch (a_copy.step) {
 	case Step::kIdle:
 		{
-			if (_portraits.queue.empty() || _clock < _holdCopiesUntil)
+			// The load request is still in _loadAsk when StepPortraits runs. Let active copies finish without starting another
+			if (_portraits.queue.empty() || _loadAsk || _pendingLoad || _clock < _holdCopiesUntil)
 				break;
 			a_copy.rel = _portraits.queue.back();
 			_portraits.queue.pop_back();
-			a_copy.job       = ++_lastJob;
-			a_copy.enableAt  = -1.0;
-			a_copy.rebuilds  = 0;
-			a_copy.dressed   = 0;
-			a_copy.drawn   = 0;
+			// Zero marks an idle slot, so skip it if the job counter wraps
+			if (++_lastJob == 0)
+				++_lastJob;
+			const auto job  = _lastJob;
+			a_copy.enableAt = -1.0;
+			a_copy.rebuilds = 0;
+			a_copy.dressed  = PackPortraitResult(job, PortraitResult::kWaiting);
+			a_copy.drawn    = PackPortraitResult(job, PortraitResult::kWaiting);
 			next(Step::kDress);
+			WriteInFlight();
 
 			// Its race and sex, should the list not have read it yet
 			auto* entry = Find(a_copy.rel);
@@ -1371,16 +1899,16 @@ void RacePresets::StepCopy(Copy& a_copy)
 			}
 
 			// The face only, as overlays, body morphs, and transforms aren't in a portrait, and each queues more work on the copy
-			if (!LoadOnto(a_copy.ref->As<RE::Actor>(), a_copy.rel, a_copy.hair, kApplyFace, a_copy.job))
+			if (!LoadOnto(a_copy.ref->As<RE::Actor>(), a_copy.rel, a_copy.hair, kApplyFace, job))
 				FinishCopy(a_copy, false);
 			break;
 		}
 	case Step::kDress:
 		{
-			const int dressed = a_copy.dressed;
-			if (dressed == 0)
+			const auto dressed = ReadPortraitResult(a_copy.dressed.load());
+			if (dressed == PortraitResult::kWaiting)
 				break;
-			if (dressed < 0) {
+			if (dressed == PortraitResult::kFailed) {
 				FinishCopy(a_copy, false);
 				break;
 			}
@@ -1398,7 +1926,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 		}
 	case Step::kBuild:
 		{
-			// The model, once it's arrived with its textures
+			// Wait for the face first. Its textures are checked below, up to kBuildMax
 			auto*        face   = FaceOf(a_copy.ref.get());
 			const auto*  entry  = Find(a_copy.rel);
 			const double waited = _clock - a_copy.since;
@@ -1410,8 +1938,8 @@ void RacePresets::StepCopy(Copy& a_copy)
 				break;
 			}
 
-			// The player's head, which a copy's first build often wears, so it's built again straight away, as waiting on its own can
-			// take seconds. Disabled for a moment, then back through the enable. A rebuild's head gets its time, should it be slow too
+			// If the first build wears the player's head, disable the copy and let kDress enable it again after kRebuildGap.
+			// Give later builds up to kBuildMax to produce the copy's own head
 			if (!HeadIsOwn(actor, face)) {
 				if (a_copy.rebuilds > 0 && waited < kBuildMax)
 					break;
@@ -1437,11 +1965,11 @@ void RacePresets::StepCopy(Copy& a_copy)
 			request.model         = face;
 			request.path          = entry->portrait.c_str();
 			request.pixels        = kPortraitSize;
-			request.supersample   = 3;  // finer edges on hair and brows
+			request.supersample   = 3;     // finer edges on hair and brows
 			request.frameFace     = true;  // one size, whatever hangs off the head
 			request.faceTint      = tint.layers.data();
 			request.faceTintCount = static_cast<std::uint32_t>(tint.layers.size());
-			request.userdata      = reinterpret_cast<void*>(static_cast<std::uintptr_t>(a_copy.job.load()));
+			request.userdata      = reinterpret_cast<void*>(static_cast<std::uintptr_t>(a_copy.drawn.load() >> 32));
 			request.callback      = [](const char*, bool a_ok, void* a_job) {
 				RacePresets::GetSingleton()->OnDrawn(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a_job)), a_ok);
 			};
@@ -1453,8 +1981,8 @@ void RacePresets::StepCopy(Copy& a_copy)
 			break;
 		}
 	case Step::kDraw:
-		if (const int drawn = a_copy.drawn; drawn != 0)
-			FinishCopy(a_copy, drawn > 0);
+		if (const auto drawn = ReadPortraitResult(a_copy.drawn.load()); drawn != PortraitResult::kWaiting)
+			FinishCopy(a_copy, drawn == PortraitResult::kMade);
 		break;
 	}
 }
@@ -1463,40 +1991,270 @@ void RacePresets::StepCopy(Copy& a_copy)
 
 void RacePresets::DrawWindow()
 {
-	// Text and spacing as RACE's other panels have them, following the widget's own scale. The cards keep their size
-	FUCK::PushScale(RaceWidget::GetClusterScale());
+	// Text and spacing at FUCK's own size, as the part picker has them. The cards keep theirs, set by the resolution alone
 	const float line = FUCK::GetFrameHeightWithSpacing();
 
-	FUCK::Header("$RACE_PresetsTitle"_T);
-
-	// Search and the favourites toggle
+	// The pad drives the cards without RB held, LT and RT still stepping RaceMenu's tabs
+	RaceWidget::KeepGamepadFocus();
+	// Give the triggers a moment when the window opens, as the press that switched tabs can reach FUCK a frame later.
+	// The release may never reach FUCK, so go by time
 	{
+		constexpr double kTabStepSettle = 0.15;
+		const int        step = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && !FUCK::IsInputDown(RACE::Keys::kGP_RB) ?
+		                            (FUCK::IsKeyPressed(ImGuiKey_GamepadR2, false) ? 1 : FUCK::IsKeyPressed(ImGuiKey_GamepadL2, false) ? -1 : 0) :
+		                            0;
 		std::scoped_lock lock(_lock);
-		const char* favLabel = "$RACE_PresetFavourites"_T;
-		const float favW     = FUCK::CalcTextSize(favLabel).x + FUCK::GetFrameHeight() + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x * 3.0f;
-		FUCK::AlignTextToFramePadding();
-		FUCK::TextUnformatted(ICON_FA_MAGNIFYING_GLASS);
-		FUCK::SameLine();
-		FUCK::SetNextItemWidth(std::max(FUCK::GetFrameHeight() * 4.0f, FUCK::GetContentRegionAvail().x - favW));
-		FUCK::InputText("##RACE_PresetSearch", &_search);
-		if (FUCK::IsItemHovered() && _search.empty())
-			FUCK::SetTooltip("$RACE_PresetSearchTip"_T);
-		FUCK::SameLine();
-		(void)FUCK::Checkbox(favLabel, &_favouritesOnly, false, false);
+		if (_tabStepsFrom < 0.0)
+			_tabStepsFrom = FUCK::GetTime() + kTabStepSettle;
+		else if (step != 0 && FUCK::GetTime() >= _tabStepsFrom && !IsSettling())  // RaceMenu has them itself till then
+			_tabStepAsk = step;
 	}
+
+	FUCK::Header("$RACE_PresetsTitle"_T);
+	const bool focusCards = DrawSearchRow();
 
 	// The cards take what the footer leaves, as it measured last frame
 	if (_footerHeight <= 0.0f)
 		_footerHeight = line * 7.0f;
-	DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight));
+	DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight), focusCards);
 
 	const float top = FUCK::GetCursorScreenPos().y;
 	DrawFooter();
 	_footerHeight = FUCK::GetCursorScreenPos().y - top;
+}
+
+bool RacePresets::DrawSearchRow()
+{
+	std::scoped_lock lock(_lock);
+
+	// Favourites on the left, the search, then filter and sort behind a button at the right edge, lit while it narrows the list
+	const float spacing   = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const float right     = FUCK::GetCursorScreenPos().x + FUCK::GetContentRegionAvail().x;
+	const float estimate  = FUCK::CalcTextSize(ICON_FA_FILTER).x + FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x * 2.0f;
+	const float filterW   = _filterButtonWidth > 0.0f ? _filterButtonWidth : estimate;
+	(void)FUCK::Checkbox("$RACE_PresetFavourites"_T, &_favouritesOnly, false, true);
+	FUCK::SameLine();
+	const float filterX = std::max(FUCK::GetCursorScreenPos().x + spacing + 1.0f, right - filterW);
+	const float searchW = filterX - FUCK::GetCursorScreenPos().x - spacing;
+	bool searchActive = false;
+	const bool submitted = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
+		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive);
+	_searchActive = !_hosted && searchActive;
+	FUCK::SameLine();
+	FUCK::SetCursorScreenPos(ImVec2(filterX, FUCK::GetCursorScreenPos().y));
+	const bool filtering = _filterSex >= 0 || !_filterRaces.empty();
+	if (FUCK::Button(ICON_FA_FILTER, filtering))
+		FUCK::OpenPopup("##RACE_PresetFilter");
+	const ImVec2 filterMin = FUCK::GetItemRectMin();
+	_filterButtonWidth    = FUCK::GetItemRectMax().x - filterMin.x;
+	if (FUCK::IsItemHovered())
+		FUCK::SetTooltip("$RACE_PresetFilterTip"_T);
+
+	// A right-click on it clears the filter
+	if (FUCK::BeginPopupContextItem("##RACE_PresetFilterMenu")) {
+		FUCK::BeginDisabled(!filtering);
+		if (FUCK::Selectable("$RACE_PresetFilterClear"_T)) {
+			_filterSex = -1;
+			_filterRaces.clear();
+		}
+		FUCK::EndDisabled();
+		FUCK::EndPopup();
+	}
+	DrawFilter(filterMin.y);
+	return submitted;
+}
+
+void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load, const char* a_selected)
+{
+	const float line = FUCK::GetFrameHeightWithSpacing();
+
+	_hosted = true;
+
+	// Read again as the host opens it, as RaceMenu's movie update isn't there to ask, then the duplicates and deletes asked for
+	const double now  = FUCK::GetTime();
+	bool         scan = now - _hostDrawnAt > 1.0;
+	_hostDrawnAt      = now;
+	std::optional<std::string> duplicate, remove;
+	{
+		std::scoped_lock lock(_lock);
+		scan      = std::exchange(_scanAsk, false) || scan;
+		duplicate = std::exchange(_duplicateAsk, std::nullopt);
+		remove    = std::exchange(_deleteAsk, std::nullopt);
+		_loadAsk.reset();
+		_selected = a_selected && *a_selected ? std::string(a_selected) + ".jslot" : std::string();
+	}
+	// The copy isn't chosen, as the host has the pick
+	if (duplicate) {
+		RunDuplicate(*duplicate, false);
+		scan = true;
+	}
+	if (remove) {
+		RunDelete(*remove);
+		scan = true;
+	}
+	if (scan)
+		Scan();
+
+	// The player as the cards are matched to them: their sex, and Khajiit, Argonian or the rest
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* npc    = player ? player->GetActorBase() : nullptr;
+		_hostSex     = npc ? (npc->IsFemale() ? 1 : 0) : -1;
+		_hostKind    = player ? KindOf(player->GetRace()) : Kind::kOther;
+	}
+
+	// Each preset's race and sex from its file, as many as a few milliseconds a frame allow, as a card waits on its own to be matched to
+	// the player, and RaceMenu's reader isn't there
+	{
+		std::scoped_lock lock(_lock);
+		const auto until = std::chrono::steady_clock::now() + kHostReadFor;
+		for (auto& entry : _entries) {
+			if (std::chrono::steady_clock::now() >= until)
+				break;
+			if (entry.bodyRead || entry.read)
+				continue;
+			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex);
+			entry.bodyRead = true;
+		}
+	}
+
+	FUCK::PushID("##RACE_PresetsHosted");
+	FUCK::BeginChild("##RACE_PresetsHostedBox", ImVec2(0.0f, a_height), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+	const bool focusCards = DrawSearchRow();
+	if (_footerHeight <= 0.0f)
+		_footerHeight = line * 3.0f;
+	_hostPicked.reset();
+	_hostLoads = false;
+	DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight), focusCards);
+	if (_hostPicked) {
+		if (a_select)
+			a_select(_hostPicked->c_str());
+		if (_hostLoads && a_load)
+			a_load(_hostPicked->c_str());
+	}
+	const float top = FUCK::GetCursorScreenPos().y;
+	DrawFooter();
+	_footerHeight = FUCK::GetCursorScreenPos().y - top;
+	FUCK::EndChild();
+	FUCK::PopID();
+
+	_hosted = false;
+}
+
+void RacePresets::DrawFilter(float a_top)
+{
+	// Just outside the panel's right edge, level with the button, so it covers none of the cards
+	const float panelRight = FUCK::GetWindowPos().x + FUCK::GetWindowSize().x;
+	FUCK::SetNextWindowPos(ImVec2(panelRight + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x, a_top));
+
+	// Smaller than the panel, sized to what's in it from the first frame, with room round the edges
+	const float scale = 0.8f;
+	FUCK::PushScale(scale);
+	const ImVec2 pad = FUCK::GetStyleVarVec(ImGuiStyleVar_WindowPadding);
+	FUCK::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad.x * 2.0f, pad.y * 2.0f));
+	const bool open = FUCK::BeginPopup("##RACE_PresetFilter", FUCK::WindowFlags::kAutoResize);
+	FUCK::PopStyleVar();
+	if (!open) {
+		FUCK::PopScale();
+		return;
+	}
+
+	const float spacing = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const auto  widest  = [](std::initializer_list<const char*> a_labels) {
+		float width = 0.0f;
+		for (const char* label : a_labels)
+			width = std::max(width, FUCK::CalcTextSize(label).x);
+		return width;
+	};
+
+	// Sort by and sex side by side, each a column of choices
+	constexpr std::pair<int, const char*> kSorts[] = { { kSortName, "$RACE_PresetSortName" }, { kSortRace, "$RACE_PresetSortRace" }, { kSortSex, "$RACE_PresetSortSex" } };
+	constexpr std::pair<int, const char*> kSexes[] = { { -1, "$RACE_PresetEither" }, { 0, "$RACE_PresetSexMale" }, { 1, "$RACE_PresetSexFemale" } };
+	const float sortW = widest({ "$RACE_PresetSortBy"_T, "$RACE_PresetSortName"_T, "$RACE_PresetSortRace"_T, "$RACE_PresetSortSex"_T }) + spacing * 2.0f;
+	const float sexW  = widest({ "$RACE_PresetSex"_T, "$RACE_PresetEither"_T, "$RACE_PresetSexMale"_T, "$RACE_PresetSexFemale"_T }) + spacing * 2.0f;
+
+	bool saveView = false;
+	FUCK::BeginGroup();
+	FUCK::TextDisabled("%s", "$RACE_PresetSortBy"_T);
+	for (const auto& [sort, label] : kSorts) {
+		if (FUCK::Selectable(FUCK::Translate(label), _sort == sort, ImGuiSelectableFlags_NoAutoClosePopups, ImVec2(sortW, 0.0f))) {
+			_sort    = sort;
+			saveView = true;
+		}
+	}
+	FUCK::EndGroup();
+	// A host shows the player's sex only, so there's no choosing it
+	if (!_hosted) {
+		FUCK::SameLine(0.0f, spacing * 3.0f);
+		FUCK::BeginGroup();
+		FUCK::TextDisabled("%s", "$RACE_PresetSex"_T);
+		for (const auto& [sex, label] : kSexes) {
+			if (FUCK::Selectable(FUCK::Translate(label), _filterSex == sex, ImGuiSelectableFlags_NoAutoClosePopups, ImVec2(sexW, 0.0f)))
+				_filterSex = sex;
+		}
+		FUCK::EndGroup();
+	}
+
+	// The races the presets are likeliest for, once each by name, as a race and its vampire share one, in two columns
+	std::vector<std::pair<std::string, std::vector<RE::TESRace*>>> races;
+	for (const auto& entry : _entries) {
+		if (_hosted && !SuitsHost(entry))
+			continue;
+		for (auto* race : entry.races | std::views::take(1)) {
+			const char* name = race ? race->GetFullName() : nullptr;
+			if (!name || !*name)
+				continue;
+			auto it = std::ranges::find_if(races, [&](const auto& a_race) { return _stricmp(a_race.first.c_str(), name) == 0; });
+			if (it == races.end())
+				races.push_back({ name, { race } });
+			else if (std::ranges::find(it->second, race) == it->second.end())
+				it->second.push_back(race);
+		}
+	}
+	std::ranges::sort(races, [](const auto& a, const auto& b) { return _stricmp(a.first.c_str(), b.first.c_str()) < 0; });
+	if (!races.empty()) {
+		FUCK::Separator();
+		FUCK::TextDisabled("%s", "$RACE_PresetRaces"_T);
+		float nameW = 0.0f;
+		for (const auto& race : races)
+			nameW = std::max(nameW, FUCK::CalcTextSize(race.first.c_str()).x);
+		const float columnW = nameW + FUCK::GetFrameHeight() + spacing * 3.0f;
+		const float startX  = FUCK::GetCursorScreenPos().x;
+		for (std::size_t i = 0; i < races.size(); ++i) {
+			auto& [name, members] = races[i];
+			bool  on              = std::ranges::any_of(members, [&](RE::TESRace* a_race) { return _filterRaces.contains(a_race); });
+			if (i % 2 == 1) {
+				FUCK::SameLine();
+				FUCK::SetCursorScreenPos(ImVec2(startX + columnW, FUCK::GetCursorScreenPos().y));
+			}
+			FUCK::PushID(name.c_str());
+			if (FUCK::Checkbox(name.c_str(), &on, false, false)) {
+				for (auto* race : members) {
+					if (on)
+						_filterRaces.insert(race);
+					else
+						_filterRaces.erase(race);
+				}
+			}
+			FUCK::PopID();
+		}
+	}
+
+	FUCK::Separator();
+	FUCK::BeginDisabled(_filterSex < 0 && _filterRaces.empty());
+	if (FUCK::Button("$RACE_PresetFilterClear"_T)) {
+		_filterSex = -1;
+		_filterRaces.clear();
+	}
+	FUCK::EndDisabled();
+
+	if (saveView)
+		SaveFavourites();
+	FUCK::EndPopup();
 	FUCK::PopScale();
 }
 
-void RacePresets::DrawCards(float a_height)
+void RacePresets::DrawCards(float a_height, bool a_focus)
 {
 	std::scoped_lock lock(_lock);
 
@@ -1517,24 +2275,75 @@ void RacePresets::DrawCards(float a_height)
 		folders.back().second.push_back(&entry);
 	}
 
-	FUCK::BeginStickyList("##RACE_PresetCards", ImVec2(0.0f, a_height));
+	// In a plain box of its own, as the part picker's list is, which trims the outer half of the list's border, so the list lines up
+	// with the search field and the footer
+	FUCK::BeginChild("##RACE_PresetCardsBox", ImVec2(0.0f, a_height), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+	FUCK::BeginStickyList("##RACE_PresetCards", ImVec2(0.0f, 0.0f));
+	if (a_focus) {
+		FUCK::SetWindowFocus();
+		FUCK::SetNavCursorVisible(true);
+	}
+	// The Enter that submits the search focuses the cards. A later Enter or E loads a card
+	const bool keyboardAccept = !a_focus && FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
+		FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !FUCK::IsAnyItemActive() &&
+		!FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup) &&
+		!FUCK::IsModifierPressed(FUCK::Modifier::kCtrl) && !FUCK::IsModifierPressed(FUCK::Modifier::kAlt) &&
+		(FUCK::IsKeyPressed(ImGuiKey_E, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) || FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+	const Entry* acceptCard = nullptr;
+	bool         focusCard  = a_focus;
+	bool         openMenu   = false;
 	if (folders.empty())
 		FUCK::TextDisabledWrapped("$RACE_PresetNoMatch"_T);
 
-	const float side = FUCK::Scale(kCardSide);
+	// The least width that fits the number of cards a row asked for, as CardGrid measures the row, so it lays out that many
+	const auto sideFor = [&] {
+		const float  spacing  = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+		const float  avail    = FUCK::GetContentRegionAvail().x;
+		const float  reserved = FUCK::GetWindowPos().x + FUCK::GetWindowSize().x - FUCK::GetCursorScreenPos().x - FUCK::GetStyleVarVec(ImGuiStyleVar_WindowPadding).x -
+		                     FUCK::GetStyleVar(ImGuiStyleVar_ScrollbarSize);
+		const float width = reserved > 0.0f && reserved < avail ? reserved : avail;
+		return std::max(FUCK::Scale(24.0f), (width + spacing) / static_cast<float>(_cardColumns) - spacing - 0.5f);
+	};
+
+	// Each folder's cards in the order asked for, by name within it
+	const auto byName = [](const Entry* a, const Entry* b) { return _stricmp(a->name.c_str(), b->name.c_str()) < 0; };
+	const auto raceOf = [](const Entry* a) -> const char* {
+		const char* name = !a->races.empty() && a->races.front() ? a->races.front()->GetFullName() : nullptr;
+		return name && *name ? name : nullptr;
+	};
+	for (auto& [folder, cards] : folders) {
+		if (_sort == kSortRace) {
+			std::ranges::stable_sort(cards, [&](const Entry* a, const Entry* b) {
+				const char* ra = raceOf(a);
+				const char* rb = raceOf(b);
+				if (!ra != !rb)
+					return ra != nullptr;  // unknown last
+				if (ra && rb)
+					if (const int c = _stricmp(ra, rb); c != 0)
+						return c < 0;
+				return byName(a, b);
+			});
+		} else if (_sort == kSortSex) {
+			std::ranges::stable_sort(cards, [&](const Entry* a, const Entry* b) {
+				const int sa = a->sex < 0 ? 2 : a->sex;
+				const int sb = b->sex < 0 ? 2 : b->sex;
+				return sa != sb ? sa < sb : byName(a, b);
+			});
+		}
+	}
 	for (auto& [folder, cards] : folders) {
 		const std::string header = (folder.empty() ? std::string("$RACE_PresetTopFolder"_T) : folder) + "###" + folder;
 		if (!FUCK::StickyHeader(header.c_str(), nullptr, static_cast<int>(cards.size()), ImGuiTreeNodeFlags_DefaultOpen))
 			continue;
 
-		FUCK::CardGrid(cards.size(), side, 1.0f, true, [&](std::size_t a_index, float a_side) {
+		FUCK::CardGrid(cards.size(), sideFor(), 1.0f, true, [&](std::size_t a_index, float a_side) {
 			auto& entry = *cards[a_index];
 
 			// Asked for as it comes into view, and kept until RaceMenu closes
 			if (entry.hasPortrait && !entry.imageAsked) {
 				FUCK::ImageRequest request;
-				request.path   = entry.portrait.c_str();
-				entry.image    = FUCK::Image::Request(request);
+				request.path     = entry.portrait.c_str();
+				entry.image      = FUCK::Image::Request(request);
 				entry.imageAsked = true;
 			}
 
@@ -1542,38 +2351,73 @@ void RacePresets::DrawCards(float a_height)
 			const std::string id        = "##" + entry.rel;
 
 			FUCK::CardDesc desc;
-			desc.id        = id.c_str();
-			desc.name      = entry.name.c_str();
-			desc.image     = entry.hasPortrait ? entry.image.operator void*() : nullptr;
-			desc.state     = capturing ? FUCK::ImageState::kLoading : FUCK::ImageState::kNone;
-			desc.glyph     = entry.hasPortrait ? nullptr : ICON_FA_USER;
-			desc.side      = a_side;
-			desc.selected  = entry.rel == _selected;
-			desc.showStar  = true;
-			desc.favourite = _favourites.contains(Lower(entry.rel));
+			desc.id             = id.c_str();
+			desc.name           = entry.name.c_str();
+			desc.image          = entry.hasPortrait ? entry.image.operator void*() : nullptr;
+			desc.state          = capturing ? FUCK::ImageState::kLoading : FUCK::ImageState::kNone;
+			desc.glyph          = entry.hasPortrait ? nullptr : ICON_FA_USER;
+			desc.side           = a_side;
+			desc.selected       = entry.rel == _selected;
+			desc.showStar       = true;
+			desc.favourite      = _favourites.contains(Lower(entry.rel));
 			desc.tooltipPicture = std::round(kPortraitShown * FUCK::GetResolutionScale());  // shown large over its tooltip
 
 			const auto r = FUCK::Card(desc);
-			if (r.favouriteAsked)
-				ToggleFavourite(entry.rel);
-			else if (r.clicked)
+			const bool focused = FUCK::IsItemFocused();
+			if (focusCard) {
+				FUCK::SetKeyboardFocusHere(-1);
+				focusCard = false;
+			}
+			if (keyboardAccept && (focused || (!acceptCard && entry.rel == _selected)))
+				acceptCard = &entry;
+			if (r.hovered && FUCK::IsMouseClicked(1)) {
+				// Its menu, opened below, outside the card's own ID
+				_menuFor  = entry.rel;
 				_selected = entry.rel;
+				openMenu  = true;
+			}
+			if (r.favouriteAsked) {
+				ToggleFavourite(entry.rel);
+			} else if (r.clicked && !keyboardAccept && !a_focus) {
+				// The pad's A loads it, as does a second mouse click on the chosen card
+				constexpr double  kDoubleClick = 0.35;
+				const double      now          = FUCK::GetTime();
+				const bool        pad          = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
+				const bool        load         = (pad || (entry.rel == _selected && now - _lastClickAt <= kDoubleClick)) && !entry.damaged;
+				const std::string stem         = fs::path(entry.rel).replace_extension().string();
+				if (_hosted) {
+					// Told to the host once the cards are drawn and the lock is let go, as what it does with them is its own
+					_hostPicked = stem;
+					_hostLoads  = load;
+				} else if (load) {
+					_loadAsk = entry.rel;
+				}
+				_selected    = entry.rel;
+				_lastClickAt = now;
+			}
 
-			// A preset needing plugins that aren't loaded is marked, as it won't load as it was made
-			if (!entry.missingMods.empty()) {
+			// A preset needing plugins that aren't loaded is marked, as it won't load as it was made, and one that can't be read at all
+			// more strongly
+			if (entry.damaged || !entry.missingMods.empty()) {
 				const float  radius = std::max(3.0f, a_side * 0.05f);
 				const ImVec2 centre(r.pictureMax.x - radius * 2.0f, r.pictureMin.y + radius * 2.0f);
 				FUCK::DrawCircleFilled(centre, radius + 1.0f, ImVec4(0.0f, 0.0f, 0.0f, 0.6f));
-				FUCK::DrawCircleFilled(centre, radius, ImVec4(0.95f, 0.55f, 0.15f, 1.0f));
+				FUCK::DrawCircleFilled(centre, radius, entry.damaged ? ImVec4(0.9f, 0.25f, 0.2f, 1.0f) : ImVec4(0.95f, 0.55f, 0.15f, 1.0f));
 			}
 
 			if (r.hovered && !r.favouriteAsked) {
 				// Its path without the extension, as every preset here is a .jslot
 				std::string tip = fs::path(entry.rel).replace_extension().string();
+				if (entry.damaged)
+					tip += std::format("\n{}", "$RACE_PresetDamaged"_T);
+				if (entry.crashed)
+					tip += std::format("\n{}", "$RACE_PresetPortraitCrashed"_T);
 				if (!entry.races.empty() || entry.sex >= 0) {
 					tip += "\n";
-					if (!entry.races.empty() && entry.races.front()->GetFullName())
-						tip += std::format("{} ", entry.races.front()->GetFullName());
+					auto*       race = entry.races.empty() ? nullptr : entry.races.front();
+					const char* name = race ? race->GetFullName() : nullptr;
+					if (name)
+						tip += std::format("{} ", name);
 					if (entry.sex >= 0)
 						tip += entry.sex == 1 ? "$RACE_PresetFemale"_T : "$RACE_PresetMale"_T;
 				}
@@ -1590,7 +2434,40 @@ void RacePresets::DrawCards(float a_height)
 			}
 		});
 	}
+	if (acceptCard && !acceptCard->damaged) {
+		_selected = acceptCard->rel;
+		if (_hosted) {
+			_hostPicked = fs::path(acceptCard->rel).replace_extension().string();
+			_hostLoads  = true;
+		} else {
+			_loadAsk = acceptCard->rel;
+		}
+	}
+
+	// The card menu handles rename, duplicate and Recycle Bin actions
+	if (openMenu)
+		FUCK::OpenPopup("##RACE_PresetMenu");
+	if (FUCK::BeginPopup("##RACE_PresetMenu")) {
+		const auto* entry = Find(_menuFor);
+		if (!_hosted && FUCK::Selectable("$RACE_PresetRename"_T)) {
+			// Its name in the save field, which renames it until it's emptied
+			_renameFrom     = _menuFor;
+			_saveName       = fs::path(_menuFor).replace_extension().string();
+			_focusSaveField = true;
+		}
+		if (FUCK::Selectable("$RACE_PresetDuplicate"_T))
+			_duplicateAsk = _menuFor;
+		if (!_hosted && entry && entry->crashed && FUCK::Selectable("$RACE_PresetPortraitRetry"_T))
+			_retryAsk = _menuFor;
+		if (FUCK::Selectable("$RACE_PresetDelete"_T))
+			_deleteAsk = _menuFor;
+		if (FUCK::IsItemHovered())
+			FUCK::SetTooltip("$RACE_PresetDeleteTip"_T);
+		FUCK::EndPopup();
+	}
+
 	FUCK::EndStickyList();
+	FUCK::EndChild();
 }
 
 void RacePresets::DrawFooter()
@@ -1609,66 +2486,181 @@ void RacePresets::DrawFooter()
 		selected      = it != _entries.end() ? &*it : nullptr;
 	}
 
-	if (selected) {
-		FUCK::TextUnformatted(selected->name.c_str());
-		if (!selected->missingMods.empty())
-			FUCK::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f), "%s %zu", "$RACE_PresetMissingCount"_T, selected->missingMods.size());
-		else if (!selected->folder.empty())
-			FUCK::TextDisabled("%s", selected->folder.c_str());
-		else
-			FUCK::TextDisabled("%s", "$RACE_PresetTopFolder"_T);
-	} else {
-		FUCK::TextDisabled("%s", "$RACE_PresetPick"_T);
-		FUCK::TextUnformatted(" ");
+	const ImVec2 pad     = FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding);
+	const float  spacing = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const auto   buttonW = [&](const char* a_label) { return FUCK::CalcTextSize(a_label).x + pad.x * 2.0f; };
+	const float  lineX   = FUCK::GetCursorScreenPos().x;
+	const float  lineW   = FUCK::GetContentRegionAvail().x;
+
+	// Text cut short with an ellipsis to fit, a whole UTF-8 character at a time
+	const auto Fit = [](std::string a_text, float a_room) {
+		if (FUCK::CalcTextSize(a_text.c_str()).x <= a_room)
+			return a_text;
+		while (!a_text.empty() && FUCK::CalcTextSize((a_text + "...").c_str()).x > a_room) {
+			while (!a_text.empty() && (static_cast<unsigned char>(a_text.back()) & 0xC0) == 0x80)
+				a_text.pop_back();
+			if (!a_text.empty())
+				a_text.pop_back();
+		}
+		return a_text + "...";
+	};
+
+	// How many cards a row on the left, then the field to save the look as a preset, its button at the right edge
+	const float stepperW = std::floor(lineW * 0.36f);
+	{
+		std::vector<std::string> sizes;
+		for (int columns = 3; columns <= 7; ++columns)
+			sizes.push_back(std::format("{} {}", columns, "$RACE_PresetPerRow"_T));
+		int at = _cardColumns - 3;
+		FUCK::SetNextItemWidth(stepperW);
+		if (FUCK::EnumStepper("##RACE_PresetCardSize", &at, sizes, false)) {
+			_cardColumns = std::clamp(at + 3, 3, 7);
+			SaveFavourites();
+		}
+		if (FUCK::IsItemHovered())
+			FUCK::SetTooltip("$RACE_PresetCardSize"_T);
 	}
 
-	// Switching to the preset's race and sex first, as RaceMenu loads a preset onto whoever's in front of it. Only where that's safe,
-	// else the setting's kept for when it is, and loads leave race and sex alone
+	// For a host, the picked preset's folder beside it, and where portraits come from while there are none. Saving, portraits and
+	// loading are RaceMenu's, or the host's
+	if (_hosted) {
+		FUCK::SameLine();
+		FUCK::AlignTextToFramePadding();
+		// What became of a duplicate or delete for a few seconds, as there's no save field to show it in
+		const float room = std::max(0.0f, lineX + lineW - FUCK::GetCursorScreenPos().x);
+		if (!_saveNote.empty() && FUCK::GetTime() - _saveNoteAt <= kNoteSeconds) {
+			if (_saveNoteBad)
+				FUCK::TextColored(kNoteBad, "%s", Fit(_saveNote, room).c_str());
+			else
+				FUCK::TextDisabled("%s", Fit(_saveNote, room).c_str());
+		} else if (selected) {
+			FUCK::TextDisabled("%s", Fit(selected->folder.empty() ? std::string("$RACE_PresetTopFolder"_T) : selected->folder, room).c_str());
+		} else {
+			FUCK::TextUnformatted(" ");
+		}
+		if (std::ranges::none_of(_entries, &Entry::hasPortrait))
+			FUCK::TextDisabledWrapped("$RACE_PresetPortraitsInRaceMenu"_T);
+		return;
+	}
+	FUCK::SameLine();
+
+	// Saves the look as it is, into a folder when the name has one. What became of the last save shows in the empty field for a few
+	// seconds, so nothing beneath comes and goes. While a preset's being renamed, its name's in the field and the button renames it,
+	// until the field's emptied
+	if (_renameFrom && (_saveName.empty() || !Find(*_renameFrom)))
+		_renameFrom.reset();
+	const char* saveLabel = _renameFrom ? "$RACE_PresetRenameButton"_T : "$RACE_PresetSave"_T;
+	const float saveW     = buttonW(saveLabel) + spacing;
+	FUCK::BeginGroup();
+	if (std::exchange(_focusSaveField, false))
+		FUCK::SetKeyboardFocusHere();
+	FUCK::SetNextItemWidth(std::max(FUCK::GetFrameHeight() * 3.0f, lineX + lineW - FUCK::GetCursorScreenPos().x - saveW));
+	const bool entered = FUCK::InputText("##RACE_PresetSaveName", &_saveName, ImGuiInputTextFlags_EnterReturnsTrue);
+	const bool typing  = FUCK::IsItemActive();
+	if (FUCK::IsItemHovered() && (_renameFrom || _saveName.empty()))
+		FUCK::SetTooltip(_renameFrom ? "$RACE_PresetRenameTip"_T : "$RACE_PresetSaveTip"_T);
+	if (typing || !_saveName.empty() || FUCK::GetTime() - _saveNoteAt > kNoteSeconds)
+		_saveNote.clear();
+	if (!_saveNote.empty()) {
+		const ImVec2      min   = FUCK::GetItemRectMin();
+		const ImVec2      max   = FUCK::GetItemRectMax();
+		const float       room  = max.x - min.x - pad.x * 2.0f;
+		const std::string shown = Fit(_saveNote, room);
+		FUCK::SetCursorScreenPos(ImVec2(min.x + pad.x, std::round(min.y + (max.y - min.y - FUCK::GetTextLineHeight()) * 0.5f)));
+		if (_saveNoteBad)
+			FUCK::TextColored(kNoteBad, "%s", shown.c_str());
+		else
+			FUCK::TextDisabled("%s", shown.c_str());
+	}
+	FUCK::EndGroup();
+	FUCK::SameLine();
+	const bool nameOk = ValidPresetName(_saveName);
+	FUCK::BeginDisabled(!nameOk);
+	if ((FUCK::Button(saveLabel) || entered) && nameOk) {
+		if (_renameFrom) {
+			_renameAsk = std::pair{ *_renameFrom, _saveName };
+			_renameFrom.reset();
+			_saveName.clear();
+		} else {
+			_saveAsk = _saveName;
+		}
+	}
+	FUCK::EndDisabled();
+
+	// Portrait progress takes the preset status row while the queue is running
+	FUCK::AlignTextToFramePadding();
+	if (making) {
+		const auto done = _portraits.total - _portraits.queue.size();
+		const auto text = std::format("{} {} / {}", "$RACE_PortraitsMaking"_T, done, _portraits.total);
+		FUCK::TextDisabled("%s", Fit(text, lineW).c_str());
+	} else if (selected) {
+		const std::string name = Fit(selected->name, std::floor(lineW * 0.55f));
+		FUCK::TextUnformatted(name.c_str());
+		FUCK::SameLine();
+		const float room = std::max(0.0f, lineW - FUCK::CalcTextSize(name.c_str()).x - spacing);
+		if (selected->damaged)
+			FUCK::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.0f), "%s", Fit("$RACE_PresetDamagedShort"_T, room).c_str());
+		else if (!selected->missingMods.empty())
+			FUCK::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f), "%s %zu", "$RACE_PresetMissingCount"_T, selected->missingMods.size());
+		else if (!selected->folder.empty())
+			FUCK::TextDisabled("%s", Fit(selected->folder, room).c_str());
+		else
+			FUCK::TextDisabled("%s", Fit("$RACE_PresetTopFolder"_T, room).c_str());
+	} else {
+		FUCK::TextUnformatted(" ");  // kept, so the rows beneath don't move as a card's chosen
+	}
+
+	// Stop or remake portraits on the button row
+	const char* stopLabel   = "$RACE_PortraitsStop"_T;
+	const char* remakeLabel = "$RACE_PortraitsRemake"_T;
+	bool        onLine      = false;  // something's on the row, so what follows goes beside it
+	if (making) {
+		if (FUCK::Button(stopLabel))
+			_stopAsk = true;
+		onLine = true;
+	} else if (!_entries.empty()) {
+		// All of them again, e.g. after installing mods that change how characters look
+		if (FUCK::Button(remakeLabel))
+			_remakeAsk = true;
+		onLine = true;
+	}
+
+	// Switching to the preset's race and sex first, beside them, as RaceMenu loads a preset onto whoever's in front of it. Only where
+	// that's safe, else the setting's kept for when it is, and loads leave race and sex alone
 	if (_raceSexSafe) {
-		if (FUCK::Checkbox("$RACE_PresetMatchBody"_T, &prefs.matchRaceSex, false, false))
+		if (onLine)
+			FUCK::SameLine();
+		if (FUCK::Checkbox("$RACE_PresetMatchBody"_T, &prefs.matchRaceSex, false, true))
 			RaceSettings::GetSingleton()->Save();
 		if (FUCK::IsItemHovered())
 			FUCK::SetTooltip("$RACE_PresetMatchBodyTip"_T);
+		onLine = true;
 	}
 
-	FUCK::BeginDisabled(!selected);
-	if (FUCK::Button("$RACE_PresetLoad"_T) && selected)
+	// Load at the right edge, or on a line of its own when the row's full
+	const char* loadLabel = "$RACE_PresetLoad"_T;
+	const float loadW     = buttonW(loadLabel);
+	if (onLine && FUCK::GetItemRectMax().x + spacing + loadW <= lineX + lineW)
+		FUCK::SameLine();
+	FUCK::SetCursorScreenPos(ImVec2(lineX + lineW - loadW, FUCK::GetCursorScreenPos().y));
+	FUCK::BeginDisabled(!selected || selected->damaged);
+	if (FUCK::Button(loadLabel) && selected && !selected->damaged)
 		_loadAsk = selected->rel;
 	FUCK::EndDisabled();
+}
 
-	// Portraits: being made, or a button to make them all again
-	FUCK::SameLine();
-	if (making) {
-		const auto done = _portraits.total - _portraits.queue.size();
-		FUCK::AlignTextToFramePadding();
-		FUCK::TextDisabled("%s %zu / %zu", "$RACE_PortraitsMaking"_T, done, _portraits.total);
-		FUCK::SameLine();
-		if (FUCK::Button("$RACE_PortraitsStop"_T))
-			_stopAsk = true;
-	} else if (!_entries.empty()) {
-		// All of them again, e.g. after installing mods that change how characters look
-		if (FUCK::Button("$RACE_PortraitsRemake"_T))
-			_remakeAsk = true;
-	}
+// For other mods, found by name in this DLL, as Menu Studio's are: Fitting Room draws the presets panel in its RaceMenu presets tab
+extern "C"
+{
+	// Bumped when a function changes how it's called
+	__declspec(dllexport) std::uint32_t RaceMenuEnhancer_GetApiVersion() { return 1; }
 
-	// Saves the look as it is, into a folder when the name has one
-	const char* saveLabel = "$RACE_PresetSave"_T;
-	const float saveW     = FUCK::CalcTextSize(saveLabel).x + FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x * 2.0f + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
-	FUCK::SetNextItemWidth(std::max(FUCK::GetFrameHeight() * 4.0f, FUCK::GetContentRegionAvail().x - saveW));
-	FUCK::InputText("##RACE_PresetSaveName", &_saveName);
-	if (FUCK::IsItemHovered() && _saveName.empty())
-		FUCK::SetTooltip("$RACE_PresetSaveTip"_T);
-	FUCK::SameLine();
-	const bool nameOk = _saveName.find_first_not_of(" \t") != std::string::npos && _saveName.find_first_of(":*?\"<>|") == std::string::npos;
-	FUCK::BeginDisabled(!nameOk);
-	if (FUCK::Button(saveLabel) && nameOk)
-		_saveAsk = _saveName;
-	FUCK::EndDisabled();
-
-	if (!_status.empty()) {
-		if (_statusBad)
-			FUCK::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1.0f), "%s", _status.c_str());
-		else
-			FUCK::TextDisabled("%s", _status.c_str());
+	// The presets panel, a_height tall, into the window being drawn. a_select and a_load are given a preset's path under
+	// SKSE\Plugins\CharGen\Presets without .jslot, as it's picked, and as it's loaded (a double click, or the pad's A). a_selected is
+	// the host's pick in the same form, or null
+	__declspec(dllexport) void RaceMenuEnhancer_DrawPresets(float a_height, void (*a_select)(const char*), void (*a_load)(const char*),
+		const char* a_selected)
+	{
+		RacePresets::GetSingleton()->DrawHosted(a_height, a_select, a_load, a_selected);
 	}
 }

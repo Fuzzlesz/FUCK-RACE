@@ -16,6 +16,12 @@ public:
 	bool IsFieldOpen() const;
 	void Draw(float a_width);
 
+	// While a part's picked, in RaceMenu's own parts panel or ours, the colour that tints it, set each movie update: hair's for hair,
+	// beards, and brows. The widget shows it in place of the field's, sent straight to RaceMenu as no field is open
+	void SetPartTint(std::optional<double> a_tintType);
+	bool HasPartColor() const { return _partTint.load() >= 0.0; }
+	void DrawPartColor(float a_width);
+
 private:
 	bool GetOpenField(RE::GFxValue& a_colorField) const;
 	void SyncFromField(RE::GFxValue& a_colorSelector);
@@ -24,6 +30,7 @@ private:
 	void ApplyWhileBusy(RE::GFxValue& a_menuInstance);
 
 	void QueueColor(std::uint32_t a_argb);
+	void UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
 	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha);
 
 	float                        _rgba[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
@@ -35,6 +42,12 @@ private:
 
 	bool   _awaitingApply = false;
 	double _lastApply     = 0.0;
+
+	std::atomic<double>          _partTint{ -1.0 };   // the part colour's tint type, or none
+	std::atomic<std::uint32_t>   _partArgb{ 0 };      // as RaceMenu has it, for drawing
+	std::optional<std::uint32_t> _partQueued;         // waiting out the pace RaceMenu sends at
+	std::optional<std::uint32_t> _partSent;           // the last sent, kept in recent as the picker closes
+	double                       _partLastSend = 0.0;
 
 	// A tint chosen by one slider and coloured by another. Changing texture applies the game's
 	// default colour, so we resend ours and keep the swatch on it

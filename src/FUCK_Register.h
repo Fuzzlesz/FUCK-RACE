@@ -5,6 +5,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-PartPicker.h"
 #include "RACE-Presets.h"
 #include "RACE-Reference.h"
 #include "RACE-Settings.h"
@@ -16,75 +17,71 @@ public:
 	const char* Id() const override { return "RACE_Widget"; }
 	const char* Title() const override { return "$RACE_Title"_T; }
 
-		bool OnAsyncInput(const void* a_event) override
+	bool OnAsyncInput(const void* a_event) override
 	{
-		if (!a_event)
+		if (!a_event || FUCK::IsMenuOpen())
 			return false;
 
-		// Defer Escape handling to the main framework if open.
-		if (FUCK::IsMenuOpen())
-			return false;
-
-		auto        inputEvents      = static_cast<RE::InputEvent* const*>(a_event);
-		static bool s_eatingEscape   = false;
-		static bool s_pendingJournal = false;
-
-		// Escape on keyboard, Start on controller. Start is always ours, so the game can't open the journal as well
-		const auto isBackOut = [](const RE::ButtonEvent* a_btn) {
-			switch (a_btn->GetDevice()) {
-			case RE::INPUT_DEVICE::kKeyboard:
-				return a_btn->GetIDCode() == RACE::Keys::kKB_Esc;
-			case RE::INPUT_DEVICE::kGamepad:
-				// The event carries the controller's own button code, not FUCK's kGP_Start
-				return a_btn->GetIDCode() == static_cast<uint32_t>(RE::BSWin32GamepadDevice::Key::kStart);
-			default:
-				return false;
-			}
+		struct BackPress
+		{
+			bool captured = false;
+			bool openJournal = false;
 		};
+		static BackPress keyboard, gamepad;
 
-		auto widget    = RaceWidget::GetSingleton();
-		bool isRSM     = widget->IsRaceMenuOpen() && !widget->IsFittingRoomOpen() && widget->IsVisible();
-		bool isJournal = widget->IsJournalOpen();
+		auto* widget = RaceWidget::GetSingleton();
+		const bool inRaceMenu = widget->IsRaceMenuOpen() && !widget->IsFittingRoomOpen();
+		const bool canOpenJournal = inRaceMenu && widget->IsVisible() && !widget->IsJournalOpen();
+		auto inputEvents = static_cast<RE::InputEvent* const*>(a_event);
+		bool handled = false;
 
 		for (auto event = *inputEvents; event; event = event->next) {
-			auto btn = event->AsButtonEvent();
-			if (!btn || !isBackOut(btn))
+			auto* btn = event->AsButtonEvent();
+			if (!btn)
+				continue;
+			const bool escape = btn->GetDevice() == RE::INPUT_DEVICE::kKeyboard && btn->GetIDCode() == RACE::Keys::kKB_Esc;
+			const bool start = btn->GetDevice() == RE::INPUT_DEVICE::kGamepad &&
+				btn->GetIDCode() == static_cast<std::uint32_t>(RE::BSWin32GamepadDevice::Key::kStart);
+			if (!escape && !start)
 				continue;
 
-			// Trap Escape to close panels or open Journal.
-			if (btn->IsDown()) {
-				if (!s_eatingEscape && isRSM && !isJournal) {
-					auto equipMgr = RaceEquipManager::GetSingleton();
-					auto lightMgr = RaceLightManager::GetSingleton();
-
-					if (FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup)) {
-						// Let ImGui handle it.
-					} else if (equipMgr->IsWindowOpen() || lightMgr->IsWindowOpen() || widget->HasOpenPanels()) {
-						// Close open child panels.
-						equipMgr->SetWindowOpen(false);
-						lightMgr->SetWindowOpen(false);
-						widget->CloseSettings();
-					} else {
-						// Open Journal on release.
-						s_pendingJournal = true;
-					}
-
-					s_eatingEscape = true;
-					return true;
-				}
-			} else {
-				s_eatingEscape = false;
-
-				if (btn->IsUp() && s_pendingJournal) {
-					s_pendingJournal = false;
-					if (isRSM && !isJournal) {
+			auto& press = escape ? keyboard : gamepad;
+			if (press.captured) {
+				handled = true;
+				if (btn->IsUp()) {
+					if (press.openJournal && canOpenJournal)
 						RE::UIMessageQueue::GetSingleton()->AddMessage(RE::JournalMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kShow, nullptr);
-					}
-					return true;
+					press = {};
 				}
+				continue;
 			}
+			if (!btn->IsDown() || !inRaceMenu || widget->IsJournalOpen())
+				continue;
+
+			// Give Escape to ImGui and keep its release out of the Journal path even after the field loses focus
+			const bool pickerEscape = escape && RacePartPicker::GetSingleton()->IsOpen();
+			const bool presetEscape = escape && RacePresets::GetSingleton()->IsWindowOpen() && RacePresets::GetSingleton()->IsSearchActive();
+			if (pickerEscape || presetEscape || FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup)) {
+				press.captured = true;
+				handled = true;
+				continue;
+			}
+			if (!canOpenJournal)
+				continue;
+
+			auto* equip = RaceEquipManager::GetSingleton();
+			auto* light = RaceLightManager::GetSingleton();
+			if (equip->IsWindowOpen() || light->IsWindowOpen() || widget->HasOpenPanels()) {
+				equip->SetWindowOpen(false);
+				light->SetWindowOpen(false);
+				widget->CloseSettings();
+			} else {
+				press.openJournal = true;
+			}
+			press.captured = true;
+			handled = true;
 		}
-		return false;
+		return handled;
 	}
 
 	void Draw() override
@@ -298,19 +295,18 @@ public:
 
 	void Draw() override
 	{
-		// Docked on the left at full height, as wide as RaceMenu's own panel, so a theme that widens it widens this too
+		if (RaceWidget::GetSingleton()->IsJournalOpen())
+			return;
+
+		// Docked on the left at full height, as wide as RaceMenu's own panel, so a theme that widens it widens this too. It slides in
+		// from the left as it fades in (kFadeIn), both linear over half a second, as RaceMenu's panels do
 		const ImVec2 display = FUCK::GetDisplaySize();
 		const float  width   = GetDefaultSize().x;
-
-		// Slides in from the left as it opens, as a menu panel does, easing to a stop
-		constexpr double SLIDE_SECONDS = 0.25;
 		if (FUCK::IsWindowAppearing())
 			_openedAt = FUCK::GetTime();
-		const float t     = static_cast<float>(std::clamp((FUCK::GetTime() - _openedAt) / SLIDE_SECONDS, 0.0, 1.0));
-		const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-
+		const float t = static_cast<float>(std::clamp((FUCK::GetTime() - _openedAt) / SLIDE_SECONDS, 0.0, 1.0));
 		FUCK::SetWindowSize(ImVec2(width, display.y));
-		FUCK::SetWindowPos(ImVec2(-width * (1.0f - eased), 0.0f));
+		FUCK::SetWindowPos(ImVec2(-width * (1.0f - t), 0.0f));
 
 		RacePresets::GetSingleton()->DrawWindow();
 
@@ -330,6 +326,19 @@ public:
 			FUCK::WindowFlags::kCustomPosition  |
 			FUCK::WindowFlags::kIgnoreUserScale ;
 
+		if (RaceWidget::GetSingleton()->IsJournalOpen())
+			return flags;
+
+		flags = flags | FUCK::WindowFlags::kFadeIn;
+
+		// Nothing taken while RaceMenu's own panels are still going, so they finish under it
+		if (RacePresets::GetSingleton()->IsSettling())
+			return flags | FUCK::WindowFlags::kPassInputToGame;
+
+		// The pad is this panel's while it's up, as RaceMenu's own Presets tab takes it, and LT and RT are passed on to RaceMenu's tabs
+		if (FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad)
+			return flags;
+
 		// The game keeps the mouse off the window, so the camera can still be turned beside it
 		ImVec2 mouse   = FUCK::GetMousePos();
 		bool   hovered = mouse.x <= _lastPos.x + _lastSize.x;
@@ -348,11 +357,70 @@ public:
 	}
 
 private:
-	static constexpr float MIN_WIDTH = 380.0f;  // at 1080p
+	static constexpr float  MIN_WIDTH     = 380.0f;  // at 1080p
+	static constexpr double SLIDE_SECONDS = 0.5;     // kFadeIn's
 
 	double _openedAt = 0.0;
 	ImVec2 _lastPos{};
 	ImVec2 _lastSize{};
+};
+
+// The part picker, docked where RaceMenu's slider list is, as the Presets panel is. It takes all input while it's up, as RaceMenu's
+// own parts panel does, so the list beneath can't move and Esc doesn't reach RaceMenu
+class RacePartPickerWindow : public FUCK::IWindow, public REX::Singleton<RacePartPickerWindow>
+{
+public:
+	const char* Id() const override { return "RACE_PartPicker"; }
+	const char* Title() const override { return "$RACE_PartsTitle"_T; }
+
+	void Draw() override
+	{
+		if (RaceWidget::GetSingleton()->IsJournalOpen())
+			return;
+
+		// Fading in and out in place, quickly (kFadeInQuick), as RaceMenu's own parts panel does
+		const ImVec2 display = FUCK::GetDisplaySize();
+		if (FUCK::IsWindowAppearing())
+			FUCK::SetWindowFocus();
+		FUCK::SetWindowSize(ImVec2(GetDefaultSize().x, display.y));
+		FUCK::SetWindowPos(ImVec2(0.0f, 0.0f));
+
+		RacePartPicker::GetSingleton()->Draw();
+	}
+
+	bool IsOpen() const override
+	{
+		const auto* widget = RaceWidget::GetSingleton();
+		return !widget->IsJournalOpen() && widget->IsActive() && RacePartPicker::GetSingleton()->IsOpen();
+	}
+
+	// Closed by FUCK, it puts the part back as a cancel does
+	void SetOpen(bool a_open) override
+	{
+		if (!a_open && !RaceWidget::GetSingleton()->IsJournalOpen())
+			RacePartPicker::GetSingleton()->Cancel();
+	}
+
+	FUCK::WindowFlags GetFlags() const override
+	{
+		const auto flags = FUCK::WindowFlags::kNoDecoration    |
+		                   FUCK::WindowFlags::kNoMove          |
+		                   FUCK::WindowFlags::kNoResize        |
+		                   FUCK::WindowFlags::kCustomPosition  |
+		                   FUCK::WindowFlags::kIgnoreUserScale;
+		return RaceWidget::GetSingleton()->IsJournalOpen() ? flags : flags | FUCK::WindowFlags::kFadeInQuick;
+	}
+
+	// As wide as the Presets panel, RaceMenu's slider panel with a little room
+	ImVec2 GetDefaultSize() const override
+	{
+		const ImVec2 display = FUCK::GetDisplaySize();
+		const float  edge    = RaceCamera::GetSingleton()->GetSliderPanelEdge() + FUCK::Scale(16.0f);
+		return ImVec2(std::clamp(edge, FUCK::Scale(MIN_WIDTH), display.x * 0.6f), display.y);
+	}
+
+private:
+	static constexpr float MIN_WIDTH = 380.0f;  // at 1080p
 };
 
 namespace FUCK_Register
@@ -371,5 +439,6 @@ namespace FUCK_Register
 		FUCK::RegisterWindow(RaceEquipWindow::GetSingleton());
 		FUCK::RegisterWindow(RaceLightWindow::GetSingleton());
 		FUCK::RegisterWindow(RacePresetsWindow::GetSingleton());
+		FUCK::RegisterWindow(RacePartPickerWindow::GetSingleton());
 	}
 }

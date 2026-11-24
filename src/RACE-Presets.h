@@ -15,7 +15,15 @@ public:
 	bool ReplacesPanel() const;
 
 	bool IsWindowOpen() const;
+	bool IsSearchActive() const { return _searchActive.load(); }
+	bool IsOnTab() const;     // on RaceMenu's Presets tab, which the window replaces, before it's shown
+	bool IsSettling() const;  // RaceMenu's own panels still going, so the window passes the input on
 	void DrawWindow();
+
+	// Fitting Room hosts the browser with search, filters, favourites and existing portraits. The host handles selection and load.
+	// a_selected and both callbacks use a path under the presets folder without .jslot
+	using HostPick = void (*)(const char* a_stem);
+	void DrawHosted(float a_height, HostPick a_select, HostPick a_load, const char* a_selected);
 
 	// RaceMenu's answer to dressing the copy, and FUCK's to drawing it, from their own threads. A late answer for an earlier
 	// preset is ignored, as its job has moved on
@@ -25,13 +33,16 @@ public:
 private:
 	struct Entry
 	{
-		std::string rel;            // from the presets folder, e.g. "Nord\\Female\\Nord_Female_01.jslot"
-		std::string name;           // the file's name without .jslot
-		std::string folder;         // rel's folder, "" at the top
-		std::string portrait;       // where its portrait is, or would be
-		std::int64_t fileTime = 0;  // when the preset last changed, so a portrait older than it is made again
-		bool        hasPortrait = false;
-		bool        portraitFailed = false;
+		std::string  rel;                     // from the presets folder, e.g. "Nord\\Female\\Nord_Female_01.jslot"
+		std::string  name;                    // the file's name without .jslot
+		std::string  folder;                  // rel's folder, "" at the top
+		std::string  portrait;                // where its portrait is, or would be
+		std::int64_t fileTime       = 0;      // when the preset last changed, so a portrait older than it is made again
+		bool         hasPortrait    = false;
+		bool         portraitFailed = false;
+		bool         damaged        = false;  // the file can't be read: empty, or not a preset
+		bool         crashed        = false;  // the game went down while its portrait was being made, so portraits skip it until it's retried
+		bool         bodyRead       = false;  // its race and sex read from the file, as a host does without RaceMenu's reader
 
 		FUCK::Image image;
 		bool        imageAsked = false;
@@ -44,7 +55,7 @@ private:
 		int                      colours   = 0;
 		int                      sliders   = 0;
 
-		// Who it was made for, from its face's head part: the races that head is for, and its sex (-1 either)
+		// Who it was made for, from its head parts: the races they're for, and its sex (-1 either)
 		std::vector<RE::TESRace*> races;
 		int                       sex = -1;
 	};
@@ -54,6 +65,13 @@ private:
 	{
 		std::vector<RE::TESRace*> races;
 		int                       sex = -1;
+	};
+
+	enum class SwitchResult
+	{
+		kWaiting,
+		kReady,
+		kFailed
 	};
 
 	// Switching over, a step a frame: sex, then race, each once, each waiting out RaceMenu's rebuild
@@ -77,16 +95,16 @@ private:
 
 	struct Copy
 	{
-		Step                                  step = Step::kIdle;
-		std::string                           rel;
-		RE::NiPointer<RE::TESObjectREFR>      ref;
-		RE::BGSColorForm*                     hair = nullptr;    // its own, as RaceMenu's load writes the preset's into it
-		double                                since    = 0.0;    // on the portraits' clock
-		double                                enableAt = -1.0;   // when it's enabled once dressed, -1 not set yet
-		int                                   rebuilds = 0;      // times its head came out as the player's and was built again
-		std::atomic<std::uint32_t>            job{ 0 };          // which preset the answers below are for
-		std::atomic<int>                      dressed{ 0 };      // 0 waiting, 1 yes, -1 no
-		std::atomic<int>                      drawn{ 0 };
+		Step                             step     = Step::kIdle;
+		std::string                      rel;
+		RE::NiPointer<RE::TESObjectREFR> ref;
+		RE::BGSColorForm*                hair     = nullptr;  // its own, as RaceMenu's load writes the preset's into it
+		double                           since    = 0.0;      // on the portraits' clock
+		double                           enableAt = -1.0;     // when it's enabled once dressed, -1 not set yet
+		int                              rebuilds = 0;        // times its head came out as the player's and was built again
+		// Each answer carries its job ID so an old callback can't write into a reused slot
+		std::atomic<std::uint64_t>       dressed{ 0 };
+		std::atomic<std::uint64_t>       drawn{ 0 };
 	};
 
 	struct Portraits
@@ -96,12 +114,20 @@ private:
 		std::size_t              total = 0;
 	};
 
-	// A load waiting on a switch of race or sex
+	// A preset load waiting for portrait copies or a race or sex switch
 	struct PendingLoad
 	{
 		std::string rel;
 		Body        body;
 		Switch      change;
+	};
+
+	// Khajiit, Argonian or the rest, for matching a host's cards to the player
+	enum class Kind
+	{
+		kOther,
+		kKhajiit,
+		kArgonian
 	};
 
 	void Scan();
@@ -110,66 +136,123 @@ private:
 	void ToggleFavourite(const std::string& a_rel);
 
 	void ReadSome(RE::GFxMovieView* a_movie, int a_count);
-	bool StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch);
+	SwitchResult StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch);
 	Body BodyOf(const std::string& a_rel);
 	bool LoadPreset(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_rel);
 	bool LoadFile(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_dataPath);
 
 	bool SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name);
 
+	// A copy beside it, named "Name (2)" and on, with its portrait, giving the copy's path from the presets folder
+	std::optional<std::string> DuplicatePreset(const std::string& a_rel);
+	// Into the Recycle Bin, so it can be put back, its portrait removed as it's made again if it is
+	bool DeletePreset(const std::string& a_rel);
+	// To a new name or folder, with its portrait and its place among the favourites, giving its new path from the presets folder
+	std::optional<std::string> RenamePreset(const std::string& a_rel, const std::string& a_name);
+	// A duplicate or a delete from a card's menu, with a note of what became of it. a_choose picks the copy
+	void RunDuplicate(const std::string& a_rel, bool a_choose);
+	void RunDelete(const std::string& a_rel);
+	// What became of a save, a duplicate, or a delete, in the empty name field for a few seconds
+	void Note(std::string a_text, bool a_bad);
+
+	// The portraits being made, in a file that's gone once they're done, so those under way when the game went down are known on
+	// the next start and skipped. With the lock held
+	void WriteInFlight() const;
+	void ReadInFlight();
+
 	void StartPortraits(bool a_remake);
 	void StepPortraits();
-	void StepCopy(Copy& a_copy);                   // with the lock held
-	void FinishCopy(Copy& a_copy, bool a_made);    // with the lock held
+	void StepCopy(Copy& a_copy);                 // with the lock held
+	void FinishCopy(Copy& a_copy, bool a_made);  // with the lock held
 	bool PlaceCopy(Copy& a_copy, const Entry& a_entry);
 	void RemoveCopy(Copy& a_copy);
-	void StopPortraits();                          // with the lock held
+	void StopPortraits();                        // with the lock held
 
-	void DrawCards(float a_height);
+	bool DrawSearchRow();
+	void DrawFilter(float a_top);  // the filter button's popup: sort, sex, and races, beside the panel from a_top down
+	void DrawCards(float a_height, bool a_focus);
 	void DrawFooter();
 
-	Entry*       Find(const std::string& a_rel);
-	bool         Matches(const Entry& a_entry) const;
-	std::size_t  CountMissingPortraits() const;
+	Entry*      Find(const std::string& a_rel);
+	static Kind KindOf(RE::TESRace* a_race);
+	bool        SuitsHost(const Entry& a_entry) const;  // the player's sex and kind of race, for a host's cards
+	bool        Matches(const Entry& a_entry) const;
+	std::size_t CountMissingPortraits() const;
 
-	mutable std::mutex       _lock;  // the entries, and the asks below, shared between drawing and the movie update
-	std::vector<Entry>       _entries;
-	std::set<std::string>    _favourites;
-	std::string              _selected;
-	std::string              _search;
-	bool                     _favouritesOnly = false;
-	std::string              _saveName;
-	std::string              _status;
-	bool                     _statusBad = false;
+	mutable std::mutex    _lock;     // the entries, and the asks below, shared between drawing and the movie update
+	std::vector<Entry>    _entries;
+	std::set<std::string> _favourites;
+	std::set<std::string> _crashed;  // lower case rels whose portrait the game went down making
+	std::string           _selected;
+	std::string           _search;
+	std::atomic<bool>     _searchActive{ false };
+	float                 _filterButtonWidth = 0.0f;
+	bool                  _favouritesOnly = false;
+
+	// How the cards are shown: their size, their order in a folder, and who they're for
+	enum Sort : int
+	{
+		kSortName,
+		kSortRace,
+		kSortSex
+	};
+	int                    _cardColumns = 4;   // cards a row, 3 to 7
+	int                    _sort        = kSortName;
+	int                    _filterSex   = -1;  // -1 either
+	std::set<RE::TESRace*> _filterRaces;       // none shows every race
+	std::string            _saveName;
+	std::string            _saveNote;          // shown in the empty name field after a save, or a failed load, in place of a line beneath
+	bool                   _saveNoteBad = false;
+	double                 _saveNoteAt  = 0.0;
 
 	// Asked for by the window, done in the movie update
-	std::optional<std::string> _loadAsk;
-	std::optional<std::string> _saveAsk;
-	bool                       _remakeAsk    = false;
-	bool                       _stopAsk      = false;
-	bool                       _scanAsk      = true;
+	std::optional<std::string>                         _loadAsk;
+	std::optional<std::string>                         _saveAsk;
+	bool                                               _remakeAsk      = false;
+	int                                                _tabStepAsk     = 0;     // LT or RT, passed on to RaceMenu's tabs while this panel holds the pad
+	double                                             _tabStepsFrom   = -1.0;  // LT and RT passed on from then, set as the window first draws
+	bool                                               _stopAsk        = false;
+	bool                                               _scanAsk        = true;
+	std::optional<std::string>                         _duplicateAsk;
+	std::optional<std::string>                         _deleteAsk;
+	std::optional<std::string>                         _retryAsk;               // a portrait skipped after a crash, to try again
+	std::optional<std::pair<std::string, std::string>> _renameAsk;              // from, to
+	std::optional<std::string>                         _renameFrom;             // the preset being renamed, its name in the save field
+	bool                                               _focusSaveField = false;
+	std::string                                        _menuFor;                // the preset a card's right-click menu is open for
 
-	Portraits                  _portraits;
+	Portraits _portraits;
 
 	// The portraits' clock, in seconds, which stands still while the game does, e.g. alt-tabbed, so no step times out then
-	double                                _clock     = 0.0;
-	double                                _clockStep = 0.0;  // the last frame's move of it
+	double                                _clock           = 0.0;
+	double                                _clockStep       = 0.0;  // the last frame's move of it
 	std::chrono::steady_clock::time_point _clockAt;
 	double                                _holdCopiesUntil = 0.0;  // on that clock, while a load of the player's settles
-	std::array<Copy, 4>        _copies;   // most of a portrait is waiting on the game, so several are made at once
-	std::atomic<std::uint32_t> _lastJob{ 0 };
+	std::array<Copy, 4>                   _copies;                 // most of a portrait is waiting on the game, so several are made at once
+	std::uint32_t                        _lastJob = 0;
 
 	std::optional<PendingLoad> _pendingLoad;
-	double                     _framingHeldUntil = -1.0;  // on the portraits' clock, -1 not held or still loading
+	double                     _framingHeldUntil = -1.0;     // on the portraits' clock, -1 not held or still loading
 	double                     _framingLoadedAt  = 0.0;
-	double                     _framingStillFor  = 0.0;   // how long the head's been still since the load
-	RE::NiPoint3               _framingHeadAt;
-	RE::NiAVObject*            _framingModel   = nullptr;  // the model at the load, compared only, to see it rebuilt
-	bool                       _framingRebuilt = false;
-	bool  _wasOpen       = false;
-	bool  _autoHeld      = false;  // stopped by hand, so the missing ones aren't started again until the list is next read
-	std::atomic<bool> _raceSexSafe{ false };  // a change of race or sex is safe here: the new game's, or with ShowRaceMenu NG
-	int   _lastMode      = -1;
-	bool  _lastReplace   = false;
-	float _footerHeight  = 0.0f;
+	double                     _framingStillFor  = 0.0;      // how long the head's been still since the load
+	RE::NiPoint3               _framingHeadAt{};
+	RE::NiAVObject*            _framingModel     = nullptr;  // the model at the load, compared only, to see it rebuilt
+	bool                       _framingRebuilt   = false;
+
+	bool                _wasOpen      = false;
+	double              _lastClickAt  = -1.0;   // the selected card's last click, so a second soon after loads it
+	bool                _autoHeld     = false;  // stopped by hand, so the missing ones aren't started again until the list is next read
+	std::atomic<bool>   _raceSexSafe{ false };  // a change of race or sex is safe here: the new game's, or with ShowRaceMenu NG
+	std::atomic<int>    _lastMode{ -1 };
+	std::atomic<double> _onTabAt{ -100.0 };     // when the Presets tab was last stepped onto, steady seconds
+	bool                _lastReplace  = false;
+	float               _footerHeight = 0.0f;
+
+	// Drawn by a host rather than over RaceMenu (DrawHosted)
+	bool                       _hosted      = false;
+	std::optional<std::string> _hostPicked;            // a card clicked this frame, for the host once the cards are drawn
+	bool                       _hostLoads   = false;
+	int                        _hostSex     = -1;      // the player's, for a host's cards
+	Kind                       _hostKind    = Kind::kOther;
+	double                     _hostDrawnAt = -100.0;  // its last draw, so a host opening it again reads the list again
 };

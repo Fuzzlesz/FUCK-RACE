@@ -297,6 +297,9 @@ void RaceColorPicker::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_
 
 	ApplyWhileBusy(a_menuInstance);
 
+	// With no field open, a change made while a part's picked goes to the part's colour
+	UpdatePartColor(a_menuInstance, fieldOpen ? std::nullopt : argb);
+
 	// Whatever the field left on a layer's entry (accept or cancel) becomes its colour
 	if (_wasFieldOpen && !fieldOpen) {
 		RememberFieldColor(a_menuInstance);
@@ -317,6 +320,81 @@ bool RaceColorPicker::GetOpenField(RE::GFxValue& a_colorField) const
 
 	RE::GFxValue menuInstance;
 	return movie && widget->GetMenuInstance(movie, menuInstance) && FindOpenField(menuInstance, a_colorField);
+}
+
+void RaceColorPicker::SetPartTint(std::optional<double> a_tintType)
+{
+	_partTint = a_tintType.value_or(-1.0);
+}
+
+void RaceColorPicker::UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb)
+{
+	const double tint = _partTint.load();
+	if (tint < 0.0) {
+		// The last colour sent while picking goes in recent, as an accepted one from the field does
+		if (auto sent = std::exchange(_partSent, std::nullopt)) {
+			std::scoped_lock lock(_pendingLock);
+			_acceptedArgb = sent;
+		}
+		_partQueued.reset();
+		return;
+	}
+
+	RE::GFxValue entry;
+	if (!GetColorEntry(a_menuInstance, tint, entry))
+		return;
+
+	// Sent as RaceMenu's update timer sends its field's, at its pace, the latest one waiting
+	if (a_argb)
+		_partQueued = a_argb;
+	const double now = FUCK::GetTime();
+	if (_partQueued && now - _partLastSend >= APPLY_INTERVAL) {
+		RE::GFxValue args[2] = { entry, ToNumber(*_partQueued) };
+		entry.SetMember("fillColor", args[1]);
+		a_menuInstance.Invoke("SendPlayerTintBySlider", nullptr, args, 2);
+		_partSent     = _partQueued;
+		_partLastSend = now;
+		_partQueued.reset();
+	}
+
+	_partArgb = EntryColor(entry);
+}
+
+void RaceColorPicker::DrawPartColor(float a_width)
+{
+	bool hasPending;
+	{
+		std::scoped_lock lock(_pendingLock);
+		hasPending = _pendingArgb.has_value();
+	}
+
+	// Read back only on outside changes, so our own edits aren't rounded every frame or undone before they're sent. Hair has no alpha
+	const std::uint32_t argb = _partArgb.load() | 0xFF000000;
+	if (!hasPending && _lastArgb != argb) {
+		UnpackArgb(argb, _rgba);
+		_lastArgb = argb;
+	}
+
+	if (FUCK::BeginTable("PartColourWidthLocker", 1, FUCK::TableFlags::kSizingFixedFit, ImVec2(a_width, 0.0f))) {
+		FUCK::TableSetupColumn("ColourCol", FUCK::TableColumnFlags::kWidthFixed, a_width);
+		FUCK::TableNextRow();
+		FUCK::TableNextColumn();
+
+		FUCK::SeparatorText("$RACE_Color"_T);
+
+		FUCK::SetNextItemWidth(-1.0f);
+		if (FUCK::ColorEdit4("##RacePartColor", _rgba, ImGuiColorEditFlags_NoAlpha)) {
+			_rgba[3] = 1.0f;
+			QueueColor(PackArgb(_rgba));
+		}
+
+		auto& colors = RaceSettings::GetSingleton()->color;
+		DrawPalette(colors.swatches, "##PartSwatches", "$RACE_ColorSwatches"_T, true);
+		if (!colors.recent.Empty())
+			DrawPalette(colors.recent, "##PartRecent", "$RACE_ColorRecent"_T, true);
+
+		FUCK::EndTable();
+	}
 }
 
 bool RaceColorPicker::IsFieldOpen() const

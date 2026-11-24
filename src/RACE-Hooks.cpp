@@ -21,10 +21,27 @@ namespace Hooks
 		static inline constexpr std::size_t            idx{ 0x33 };
 	};
 
+	// Let the movie see the native camera. Only preserve the composed view across updates that run outside the movie
+	thread_local bool g_advancingRaceMenu = false;
+
+	struct RaceSexCamera_Update
+	{
+		static void thunk(RE::RaceSexCamera* a_this)
+		{
+			func(a_this);
+			if (!g_advancingRaceMenu)
+				RaceCamera::GetSingleton()->RestoreSliderViewAfterNativeUpdate(a_this->cameraRoot.get());
+		}
+
+		static inline REL::Relocation<decltype(thunk)> func;
+		static inline constexpr std::size_t            idx{ 0x02 };
+	};
+
 	struct RaceSexMenu_AdvanceMovie
 	{
 		static void thunk(RE::RaceSexMenu* a_this, float a_interval, std::uint32_t a_currentTime)
 		{
+			const bool wasAdvancing = std::exchange(g_advancingRaceMenu, true);
 			RaceCamera::GetSingleton()->Revert();
 
 			func(a_this, a_interval, a_currentTime);
@@ -32,6 +49,7 @@ namespace Hooks
 			RaceWidget::GetSingleton()->OnAdvanceMovie(a_this);
 
 			RaceCamera::GetSingleton()->Update(a_interval);
+			g_advancingRaceMenu = wasAdvancing;
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -42,5 +60,7 @@ namespace Hooks
 	{
 		stl::write_vfunc<SetFormEditorID>(RE::TESIdleForm::VTABLE[0]);
 		stl::write_vfunc<RaceSexMenu_AdvanceMovie>(RE::VTABLE_RaceSexMenu[0]);
+		if (!REL::Module::IsVR())
+			stl::write_vfunc<RaceSexCamera_Update>(RE::VTABLE_RaceSexCamera[0]);
 	}
 }

@@ -48,7 +48,16 @@ public:
 	// Base size of the widget and its panels, including the user's resize
 	static float GetClusterScale();
 
-	int  GetCurrentMode() const;
+	// For a panel that takes the pad, the Presets panel and the part picker: called in its window, it takes focus back from the widget
+	// once RB is let go, so the pad drives it without RB held
+	static void KeepGamepadFocus();
+
+	// A search field with its magnifying glass inside at the end, as the Presets panel and the part picker have it. Its tip shows while
+	// it's hovered and empty
+	static bool SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip,
+		ImGuiInputTextFlags a_flags = 0, bool* a_active = nullptr);
+
+	int  GetCurrentMode() const { return _currentMode.load(); }
 	bool IsOnSculptTab() const { return GetCurrentMode() == 3; }
 	bool IsOnCameraTab() const { return GetCurrentMode() == 2; }
 	bool IsOnSlidersTab() const { return GetCurrentMode() == 0; }
@@ -86,7 +95,7 @@ private:
 	bool              _isFittingRoomOpen   = false;
 	bool              _fittingRoomVisible  = false;
 	bool              _wasActive           = false;
-	bool              _isJournalOpen       = false;
+	std::atomic<bool> _isJournalOpen{ false };
 	bool              _isConfirmingDone    = false;
 	bool              _isNameEntry         = false;
 	RE::GFxMovieView* _cachedRaceMenuMovie = nullptr;
@@ -96,6 +105,7 @@ private:
 	bool _showLightSettings  = false;
 
 	bool _freezeWireframe = false;
+	std::atomic<bool> _mirrorAsk{ false };
 
 	// The sculpt tab's checkboxes, as FUCK laid them out last frame (see DrawTuckedCheckbox)
 	float _tuckedRowGap   = 0.0f;
@@ -109,5 +119,6 @@ private:
 	float _lightW    = 0.0f;
 	float _equipW    = 0.0f;
 
+	std::atomic<int> _currentMode{ -1 };  // sampled after RaceMenu advances
 	int _lastMode = -1;
 };
