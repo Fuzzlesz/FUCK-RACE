@@ -16,6 +16,7 @@ public:
 
 	bool IsWindowOpen() const;
 	bool IsSearchActive() const { return _searchActive.load(); }
+	bool IsHeadImportDialogOpen() const { return _headImportDialogOpen.load(); }
 	bool IsOnTab() const;     // on RaceMenu's Presets tab, which the window replaces, before it's shown
 	bool IsSettling() const;  // RaceMenu's own panels still going, so the window passes the input on
 	void DrawWindow();
@@ -36,6 +37,7 @@ private:
 		std::string  rel;                     // from the presets folder, e.g. "Nord\\Female\\Nord_Female_01.jslot"
 		std::string  name;                    // the file's name without .jslot
 		std::string  folder;                  // rel's folder, "" at the top
+		std::string  pairedHead;              // a matching exported NIF, from the game folder
 		std::string  portrait;                // where its portrait is, or would be
 		std::int64_t fileTime       = 0;      // when the preset last changed, so a portrait older than it is made again
 		bool         hasPortrait    = false;
@@ -48,7 +50,7 @@ private:
 		bool        imageAsked = false;
 
 		// From RaceMenu's own reader, filled in a few a frame
-		bool                     read = false;
+		bool                     read      = false;
 		std::vector<std::string> mods;
 		std::vector<std::string> missingMods;
 		int                      headParts = 0;
@@ -103,15 +105,15 @@ private:
 		double                           enableAt = -1.0;     // when it's enabled once dressed, -1 not set yet
 		int                              rebuilds = 0;        // times its head came out as the player's and was built again
 		// Each answer carries its job ID so an old callback can't write into a reused slot
-		std::atomic<std::uint64_t>       dressed{ 0 };
-		std::atomic<std::uint64_t>       drawn{ 0 };
+		std::atomic<std::uint64_t> dressed{ 0 };
+		std::atomic<std::uint64_t> drawn{ 0 };
 	};
 
 	struct Portraits
 	{
 		bool                     running = false;
 		std::vector<std::string> queue;  // rels still to do
-		std::size_t              total = 0;
+		std::size_t              total   = 0;
 	};
 
 	// A preset load waiting for portrait copies or a race or sex switch
@@ -170,8 +172,11 @@ private:
 
 	bool DrawSearchRow(bool a_focusSearch);
 	void DrawFilter(float a_top);  // the filter button's popup: sort, sex, and races, beside the panel from a_top down
-	void DrawCards(float a_height, bool a_focus);
+	bool DrawCards(float a_height, bool a_focus);
+	void ApplyCard(const Entry& a_entry);  // with the lock held
 	void DrawFooter();
+	void FinishHeadImport(bool a_keepEditor = false);
+	bool AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode);
 
 	Entry*      Find(const std::string& a_rel);
 	static Kind KindOf(RE::TESRace* a_race);
@@ -187,7 +192,8 @@ private:
 	std::string           _search;
 	std::atomic<bool>     _searchActive{ false };
 	float                 _filterButtonWidth = 0.0f;
-	bool                  _favouritesOnly = false;
+	float                 _pairHeadWidth     = 0.0f;
+	bool                  _favouritesOnly    = false;
 
 	// How the cards are shown: their size, their order in a folder, and who they're for
 	enum Sort : int
@@ -208,6 +214,7 @@ private:
 	// Asked for by the window, done in the movie update
 	std::optional<std::string>                         _loadAsk;
 	std::optional<std::string>                         _saveAsk;
+	bool                                               _importHeadAsk  = false;
 	bool                                               _remakeAsk      = false;
 	int                                                _tabStepAsk     = 0;     // LT or RT, passed on to RaceMenu's tabs while this panel holds the pad
 	double                                             _tabStepsFrom   = -1.0;  // LT and RT passed on from then, set as the window first draws
@@ -229,9 +236,14 @@ private:
 	std::chrono::steady_clock::time_point _clockAt;
 	double                                _holdCopiesUntil = 0.0;  // on that clock, while a load of the player's settles
 	std::array<Copy, 4>                   _copies;                 // most of a portrait is waiting on the game, so several are made at once
-	std::uint32_t                        _lastJob = 0;
+	std::uint32_t                         _lastJob         = 0;
 
 	std::optional<PendingLoad> _pendingLoad;
+	std::optional<std::string> _headImport;                  // empty path opens RaceMenu's file chooser
+	std::string                _pairedHeadAfterLoad;
+	RE::GPtr<RE::GFxMovieView> _headImportMovie;
+	RE::GFxValue               _headImportEditor;
+	std::atomic<bool>          _headImportDialogOpen{ false };
 	double                     _framingHeldUntil = -1.0;     // on the portraits' clock, -1 not held or still loading
 	double                     _framingLoadedAt  = 0.0;
 	double                     _framingStillFor  = 0.0;      // how long the head's been still since the load
@@ -239,14 +251,17 @@ private:
 	RE::NiAVObject*            _framingModel     = nullptr;  // the model at the load, compared only, to see it rebuilt
 	bool                       _framingRebuilt   = false;
 
-	bool                _wasOpen      = false;
-	double              _lastClickAt  = -1.0;   // the selected card's last click, so a second soon after loads it
-	bool                _autoHeld     = false;  // stopped by hand, so the missing ones aren't started again until the list is next read
-	std::atomic<bool>   _raceSexSafe{ false };  // a change of race or sex is safe here: the new game's, or with ShowRaceMenu NG
+	bool                _wasOpen           = false;
+	double              _lastClickAt       = -1.0;   // the selected card's last click, so a second soon after loads it
+	bool                _autoHeld          = false;  // stopped by hand, so the missing ones aren't started again until the list is next read
+	std::atomic<bool>   _raceSexSafe{ false };       // a change of race or sex is safe here: the new game's, or with ShowRaceMenu NG
 	std::atomic<int>    _lastMode{ -1 };
-	std::atomic<double> _onTabAt{ -100.0 };     // when the Presets tab was last stepped onto, steady seconds
-	bool                _lastReplace  = false;
-	float               _footerHeight = 0.0f;
+	std::atomic<double> _onTabAt{ -100.0 };          // when the Presets tab was last stepped onto, steady seconds
+	bool                _lastReplace       = false;
+	float               _footerHeight      = 0.0f;
+	float               _matchRaceSexWidth = 0.0f;
+	bool                _focusCardsOnOpen  = false;
+	std::string         _focusedCard;
 
 	// Drawn by a host rather than over RaceMenu (DrawHosted)
 	bool                       _hosted      = false;

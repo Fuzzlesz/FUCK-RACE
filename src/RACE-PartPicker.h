@@ -26,18 +26,29 @@ public:
 private:
 	struct Part
 	{
-		std::uint32_t index = 0;  // its place in the game's list, the slider's position for it
-		std::string   name;       // its name, else its editor ID
-		std::string   editorID;
-		std::string   plugin;     // the plugin that made it
-		std::string   search;     // the three, lower case
-		std::string   favourite;  // its key among the favourites: plugin and editor ID, else name, lower case
+		std::uint32_t            index    = 0;  // its place in the game's list, the slider's position for it
+		RE::FormID               formID   = 0;
+		RE::FormID               original = 0;  // an Unisexy part's source, when resolved
+		std::uint32_t            kind     = 0;
+		std::string              name;          // its name, else its editor ID
+		std::string              editorID;
+		std::string              plugin;        // the plugin that made it
+		std::string              search;        // the three, lower case
+		std::vector<std::string> tags;
+		std::string              favourite;     // its key among the favourites: plugin and editor ID, else name, lower case
 	};
 
 	struct PluginFilter
 	{
 		std::string name;
 		bool        on = false;  // none on shows them all, as RaceMenu's filter does
+	};
+
+	struct TagFilter
+	{
+		std::string name;
+		std::string label;
+		bool        on = false;
 	};
 
 	bool Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID);
@@ -56,17 +67,18 @@ private:
 	std::optional<double> _askFor;           // the slider asked for
 
 	// The slider open, and its parts
-	bool                      _open = false;
-	std::string               _title;          // the slider's own name, as RaceMenu shows it
+	bool                      _open       = false;
+	std::string               _title;           // the slider's own name, as RaceMenu shows it
 	std::vector<Part>         _parts;
-	std::vector<PluginFilter> _plugins;        // those with a part here, sorted
-	std::string               _callback;       // the slider's
-	double                    _sliderID = 0.0;
-	std::uint32_t             _kind     = 0;   // which of the game's lists, e.g. 3 for hair
+	std::vector<TagFilter>    _tags;
+	std::vector<PluginFilter> _plugins;         // those with a part here, sorted
+	std::string               _callback;        // the slider's
+	double                    _sliderID   = 0.0;
+	std::uint32_t             _kind       = 0;  // which of the game's lists, e.g. 3 for hair
 	std::uint32_t             _initial    = 0;  // the slider's value at open, used for Compare and Cancel
 	std::uint32_t             _initialRow = 0;  // the row marked as the starting part when step 0 has a duplicate
-	std::uint32_t             _selected = 0;
-	std::uint32_t             _sent     = 0;   // what the game was last told
+	std::uint32_t             _selected   = 0;
+	std::uint32_t             _sent       = 0;  // what the game was last told
 
 	// Asked for by the window, sent in the movie update
 	std::optional<std::uint32_t> _previewAsk;
@@ -76,18 +88,19 @@ private:
 	double                       _lastSend  = 0.0;
 
 	// The window
-	std::string _search;
+	std::string       _search;
 	std::atomic<bool> _searchActive{ false };
-	bool        _scrollToSelected = false;
-	bool        _comparing        = false;  // the part it opened on shown while Alt or the pad's X is held
-	bool        _randomAsk        = false;
-	float       _hintScale        = 1.0f;   // the hints' size, under 1 when a theme's font is too wide for them
-	float       _hintFullW        = 0.0f;   // their width at full size, measured once
-	bool        _favouritesOnly   = false;
-	bool        _pluginHeaders    = false;  // the list grouped under a header for each plugin, kept in parts.ini
-	double      _openedAt         = 0.0;
-	double      _closedAt         = -1.0;
-	bool        _panelsBackAsk    = false;  // RaceMenu's panels to come back, once the picker's faded out
+	bool              _scrollToSelected = false;
+	bool              _comparing        = false;  // the part it opened on shown while Alt or the pad's X is held
+	bool              _randomAsk        = false;
+	float             _hintScale        = 1.0f;   // the hints' size, under 1 when a theme's font is too wide for them
+	float             _hintFullW        = 0.0f;   // their width at full size, measured once
+	bool              _favouritesOnly   = false;
+	bool              _tagsOpen         = false;
+	bool              _pluginHeaders    = false;  // the list grouped under a header for each plugin, kept in parts.ini
+	double            _openedAt         = 0.0;
+	double            _closedAt         = -1.0;
+	bool              _panelsBackAsk    = false;  // RaceMenu's panels to come back, once the picker's faded out
 
 	std::set<std::string>       _favourites;
 	std::map<std::string, bool> _pluginOpen;                // each plugin's header in the list, open until folded

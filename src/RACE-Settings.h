@@ -14,6 +14,7 @@ struct WidgetSettings
 
 	// The presets browser, in place of RaceMenu's own panel
 	bool  replacePresets = true;
+	bool  pairPresetHead = true;
 	bool  matchRaceSex   = true;  // switch to the preset's race and sex before loading it, where that's safe
 };
 

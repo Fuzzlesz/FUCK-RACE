@@ -6,6 +6,29 @@
 #include "RACE-Inputs.h"
 #include "RACE-Widget.h"
 
+// Glaze's reflection needs external linkage on MSVC.
+namespace PartTagJson
+{
+	struct TagLabel
+	{
+		std::string name;
+		std::string label;
+
+		// MSVC can instantiate the variant's comparison while compiling Glaze's reader.
+		auto operator<=>(const TagLabel&) const = default;
+	};
+
+	struct TagLabels
+	{
+		struct PartType
+		{
+			std::uint32_t                                    type = 0;
+			std::vector<std::variant<std::string, TagLabel>> tags;
+		};
+		std::vector<PartType> parts;
+	};
+}
+
 namespace
 {
 	constexpr double kEntrySlider = 2.0;    // RaceMenuDefines ENTRY_TYPE_SLIDER
@@ -167,8 +190,8 @@ namespace
 	// GetSliderData resolves parts starting at step 1. Step 0 is the race's default
 	struct RaceMenuParts
 	{
-		std::vector<std::pair<std::uint32_t, RE::BGSHeadPart*>> parts;  // original slider step, even when a lookup fails
-		RE::BGSHeadPart* defaultPart = nullptr;                       // slider value 0
+		std::vector<std::pair<std::uint32_t, RE::BGSHeadPart*>> parts;                  // original slider step, even when a lookup fails
+		RE::BGSHeadPart*                                        defaultPart = nullptr;  // slider value 0
 	};
 
 	constexpr std::uint32_t kRaceMenuSliderOffset = 200;  // its morph sliders' indices start here
@@ -255,7 +278,8 @@ namespace
 			return a_text;
 
 		RE::GFxValue field;
-		if (!a_movie->GetVariable(&field, "_root.FUCK_RACE_translate") || !field.IsDisplayObject()) {
+		constexpr auto fieldPath = "_root.FUCK_RACE_translate";
+		if (!a_movie->GetVariable(&field, fieldPath) || !field.IsDisplayObject()) {
 			RE::GFxValue root, depth;
 			if (!a_movie->GetVariable(&root, "_root") || !root.IsDisplayObject() || !root.Invoke("getNextHighestDepth", &depth, nullptr, 0))
 				return a_text;
@@ -266,7 +290,8 @@ namespace
 			args[3] = RE::GFxValue(0.0);
 			args[4] = RE::GFxValue(1.0);
 			args[5] = RE::GFxValue(1.0);
-			if (!root.Invoke("createTextField", &field, args, 6) || !field.IsDisplayObject())
+			if (!root.Invoke("createTextField", nullptr, args, 6) ||
+				!a_movie->GetVariable(&field, fieldPath) || !field.IsDisplayObject())
 				return a_text;
 			field.SetMember("_visible", RE::GFxValue(false));
 		}
@@ -276,6 +301,211 @@ namespace
 		field.SetMember("text", text);
 		RE::GFxValue translated;
 		return field.GetMember("text", &translated) && translated.IsString() && *translated.GetString() ? translated.GetString() : a_text;
+	}
+
+	// Prefix of SKEE's v1 FormTag interface, through the one method we call.
+	// Keep the virtual slots in the order declared in RaceMenu's IPluginInterface.h.
+	namespace RaceMenuTags
+	{
+		struct PluginInterface
+		{
+			virtual ~PluginInterface() = default;
+			virtual std::uint32_t GetVersion() = 0;
+			virtual void Revert() = 0;
+		};
+
+		struct InterfaceMap
+		{
+			virtual PluginInterface* QueryInterface(const char*) = 0;
+		};
+
+		struct FormTagInterface : PluginInterface
+		{
+			struct TagVisitor
+			{
+				virtual void Visit(const char*) = 0;
+			};
+
+			virtual bool AddTag(RE::TESForm*, const char*) = 0;
+			virtual bool RemoveTag(RE::TESForm*, const char*) = 0;
+			virtual bool HasTags(RE::TESForm*) = 0;
+			virtual bool HasTag(RE::TESForm*, const char*) = 0;
+			virtual void GetTags(RE::TESForm*, TagVisitor&) = 0;
+		};
+
+		FormTagInterface* Get()
+		{
+			static auto* tags = []() -> FormTagInterface* {
+				struct
+				{
+					InterfaceMap* interfaceMap = nullptr;
+				} exchange;
+				auto* messaging = SKSE::GetMessagingInterface();
+				if (!messaging || !messaging->Dispatch(0x9E3779B9, &exchange, sizeof(exchange), "skee") || !exchange.interfaceMap)
+					return nullptr;
+				auto* api = exchange.interfaceMap->QueryInterface("FormTag");
+				return api && api->GetVersion() == 1 ? static_cast<FormTagInterface*>(api) : nullptr;
+			}();
+			return tags;
+		}
+	}
+
+	// RaceMenu's tag packs, for builds that don't return tags from GetSliderPartData.
+	using TagAssignments = std::map<std::string, std::variant<std::string, std::vector<std::string>>>;
+
+	template <class T>
+	bool ReadTagFile(const std::string& a_path, T& a_data)
+	{
+		RE::BSResourceNiBinaryStream stream(a_path);
+		if (!stream.good() || !stream.stream || stream.stream->totalSize == 0)
+			return false;
+
+		std::string text(stream.stream->totalSize, '\0');
+		if (!stream.read(text.data(), static_cast<std::uint32_t>(text.size())))
+			return false;
+		if (text.starts_with("\xEF\xBB\xBF"))
+			text.erase(0, 3);
+		if (const auto error = glz::read_jsonc(a_data, text)) {
+			logger::warn("Part picker: couldn't read {}: {}", a_path, glz::format_error(error, text));
+			return false;
+		}
+		return true;
+	}
+
+	RE::BGSHeadPart* TaggedPart(RE::TESDataHandler& a_data, const std::string& a_identifier)
+	{
+		const auto bar = a_identifier.find('|');
+		if (bar == std::string::npos)
+			return RE::TESForm::LookupByEditorID<RE::BGSHeadPart>(a_identifier);
+
+		RE::FormID  local = 0;
+		const char* first = a_identifier.data() + bar + 1;
+		const char* last  = a_identifier.data() + a_identifier.size();
+		if (last - first >= 2 && first[0] == '0' && (first[1] == 'x' || first[1] == 'X'))
+			first += 2;
+		const auto result = std::from_chars(first, last, local, 16);
+		if (result.ec != std::errc{} || result.ptr != last)
+			return nullptr;
+		return a_data.LookupForm<RE::BGSHeadPart>(local, a_identifier.substr(0, bar));
+	}
+
+	struct PartTagFiles
+	{
+		std::unordered_map<RE::FormID, std::set<std::string>>                 assignments;
+		std::unordered_map<std::string, std::set<std::string>>                editorIDs;
+		std::unordered_map<std::uint32_t, std::map<std::string, std::string>> labels;
+	};
+
+	const PartTagFiles& GetPartTagFiles()
+	{
+		// Read through Skyrim's resource system, as RaceMenu does, for loose files and BSAs.
+		// A tag pack can be shipped under a different plugin from the parts it tags.
+		static const auto files = [] {
+			PartTagFiles result;
+			auto*        data = RE::TESDataHandler::GetSingleton();
+			if (!data)
+				return result;
+
+			for (const auto* file : data->files) {
+				if (!file)
+					continue;
+				const auto name = file->GetFilename();
+				if (data->LookupLoadedModByName(name) != file && data->LookupLoadedLightModByName(name) != file)
+					continue;
+
+				const auto     path = std::format("SKSE\\Plugins\\CharGen\\Tags\\{}\\", name);
+				TagAssignments assignments;
+				if (ReadTagFile(path + "tags.json", assignments)) {
+					for (const auto& [identifier, tags] : assignments) {
+						const auto*           part = TaggedPart(*data, identifier);
+						std::set<std::string> assigned;
+						const auto            add  = [&](const std::string& a_tag) {
+							if (!a_tag.empty())
+								assigned.insert(Lower(a_tag));
+						};
+						if (const auto* tag = std::get_if<std::string>(&tags)) {
+							add(*tag);
+						} else {
+							for (const auto& tagName : std::get<std::vector<std::string>>(tags))
+								add(tagName);
+						}
+						if (part) {
+							auto& byForm = result.assignments[part->GetFormID()];
+							byForm.insert(assigned.begin(), assigned.end());
+						}
+						// Keep plain EditorIDs available for generated parts even when an original resolved by FormID.
+						if (identifier.find('|') == std::string::npos) {
+							const auto source     = part ? part->GetFile(0) : nullptr;
+							const auto plugin     = source ? source->GetFilename() : name;
+							auto&      byEditorID = result.editorIDs[Lower(std::format("{}|{}", plugin, identifier))];
+							byEditorID.insert(assigned.begin(), assigned.end());
+						}
+					}
+				}
+
+				PartTagJson::TagLabels labels;
+				if (ReadTagFile(path + "parts.json", labels)) {
+					for (const auto& group : labels.parts) {
+						for (const auto& tag : group.tags) {
+							if (const auto* label = std::get_if<PartTagJson::TagLabel>(&tag)) {
+								if (!label->name.empty())
+									result.labels[group.type][Lower(label->name)] = label->label.empty() ? label->name : label->label;
+							} else {
+								const auto& tagName = std::get<std::string>(tag);
+								if (!tagName.empty())
+									result.labels[group.type][Lower(tagName)] = tagName;
+							}
+						}
+					}
+				}
+			}
+			logger::info("Part picker: loaded tag files with {} form assignments and {} plugin/EditorID assignments",
+				result.assignments.size(), result.editorIDs.size());
+			return result;
+		}();
+		return files;
+	}
+
+	constexpr std::string_view kUnisexySuffix = "_Unisexy";
+
+	const RE::TESFile* PartSourceFile(RE::FormID a_id)
+	{
+		// Unisexy allocates a new form, then gives it a FormID in the source plugin's range.
+		// The new form need not have the original plugin's source-file entry.
+		auto*      data  = RE::TESDataHandler::GetSingleton();
+		const auto index = static_cast<std::uint8_t>(a_id >> 24);
+		if (!data || !a_id || index == 0xFF)
+			return nullptr;
+		if (index == 0xFE)
+			return data->LookupLoadedLightModByIndex(static_cast<std::uint16_t>((a_id >> 12) & 0xFFF));
+		return data->LookupLoadedModByIndex(index);
+	}
+
+	RE::FormID InheritUnisexyTags(const RE::BGSHeadPart& a_part, std::string_view a_editorID, const std::string& a_plugin,
+		std::vector<std::string>& a_tags)
+	{
+		if (a_plugin.empty() || !a_editorID.ends_with(kUnisexySuffix))
+			return 0;
+		a_editorID.remove_suffix(kUnisexySuffix.size());
+		auto*       original = RE::TESForm::LookupByEditorID<RE::BGSHeadPart>(std::string(a_editorID));
+		const auto* file     = original ? original->GetFile(0) : nullptr;
+		if (!file || _stricmp(std::string_view(file->GetFilename()).data(), a_plugin.c_str()) != 0 || original->type.get() != a_part.type.get())
+			return 0;
+
+		if (auto* api = RaceMenuTags::Get()) {
+			struct CollectTags : RaceMenuTags::FormTagInterface::TagVisitor
+			{
+				explicit CollectTags(std::vector<std::string>& a_out) : out(a_out) {}
+				void Visit(const char* a_tag) override
+				{
+					if (a_tag && *a_tag)
+						out.push_back(Lower(a_tag));
+				}
+				std::vector<std::string>& out;
+			} visitor(a_tags);
+			api->GetTags(original, visitor);
+		}
+		return original->GetFormID();
 	}
 
 	// A part's name without the markup RaceMenu dresses it in, such as the plugin it adds in small coloured text beside names that
@@ -408,24 +638,6 @@ namespace
 	}
 
 	std::string PartsIniPath() { return FUCK::PluginSettings().GetConfigDirectory() + "\\parts.ini"; }
-
-	// Letters and numbers typed while nothing has the keyboard. E accepts while the search is empty.
-	void TypeIntoSearch(std::string& a_search)
-	{
-		if (FUCK::IsAnyItemActive() || FUCK::IsKeyDown(ImGuiKey_LeftCtrl) || FUCK::IsKeyDown(ImGuiKey_RightCtrl) || FUCK::IsKeyDown(ImGuiKey_LeftAlt) ||
-			FUCK::IsKeyDown(ImGuiKey_RightAlt))
-			return;
-		for (int key = ImGuiKey_A; key <= ImGuiKey_Z; ++key) {
-			if (FUCK::IsKeyPressed(static_cast<ImGuiKey>(key)) && (key != ImGuiKey_E || !a_search.empty()))
-				a_search.push_back(static_cast<char>('a' + (key - ImGuiKey_A)));
-		}
-		for (int key = ImGuiKey_0; key <= ImGuiKey_9; ++key) {
-			if (FUCK::IsKeyPressed(static_cast<ImGuiKey>(key)))
-				a_search.push_back(static_cast<char>('0' + (key - ImGuiKey_0)));
-		}
-		if (!a_search.empty() && FUCK::IsKeyPressed(ImGuiKey_Backspace))
-			a_search.pop_back();
-	}
 }
 
 void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
@@ -491,7 +703,7 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 			}
 
 			double sliderID = -1.0;
-			auto* movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
+			auto*  movie    = RaceWidget::GetSingleton()->GetCachedMenuMovie();
 			if (IsSliderEntry(entry, &sliderID) && CanListLegacyParts(movie, entry, sliderID))
 				RacePartPicker::GetSingleton()->AskFor(sliderID);
 		}
@@ -606,8 +818,14 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 		part.name     = full && *full ? full : part.editorID;
 		if (part.name.empty())
 			part.name = std::format("{:08X}", a_headPart->GetFormID());
-		if (auto* file = a_headPart->GetFile(0))
+		part.formID = a_headPart->GetFormID();
+		const auto* file = part.editorID.ends_with(kUnisexySuffix) ? PartSourceFile(part.formID) : nullptr;
+		if (!file)
+			file = a_headPart->GetFile(0);
+		if (file)
 			part.plugin = std::string(file->GetFilename());
+		part.kind      = static_cast<std::uint32_t>(a_headPart->type.get());
+		part.original  = InheritUnisexyTags(*a_headPart, part.editorID, part.plugin, part.tags);
 		part.search    = Lower(std::format("{}\n{}\n{}", part.name, part.editorID, part.plugin));
 		part.favourite = Lower(std::format("{}|{}", part.plugin, part.editorID.empty() ? part.name : part.editorID));
 		if (!part.plugin.empty())
@@ -630,11 +848,15 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 	}
 
 	// For RaceMenu-defined sliders such as Face Part, newer builds can supply each part's step, name and plugin through GetSliderPartData
-	RE::GFxValue partData, partList;
+	RE::GFxValue partData, partList, charGen, id(a_sliderID);
+	const auto getParts = [&](RE::GFxValue& a_source) {
+		return a_source.HasMember("GetSliderPartData") && a_source.Invoke("GetSliderPartData", &partData, &id, 1) &&
+			partData.IsObject() && partData.GetMember("parts", &partList) && partList.IsArray() && partList.GetArraySize() > 0;
+	};
+	const bool haveParts = getParts(entry) ||
+		(a_movie->GetVariable(&charGen, "_global.skse.plugins.CharGen") && charGen.IsObject() && getParts(charGen));
 	if (!list && !ours) {
-		RE::GFxValue id(a_sliderID);
-		if (!entry.HasMember("GetSliderPartData") || !entry.Invoke("GetSliderPartData", &partData, &id, 1) || !partData.IsObject() ||
-			!partData.GetMember("parts", &partList) || !partList.IsArray()) {
+		if (!haveParts) {
 			RE::GFxValue text;
 			logger::info("Part picker: can't list '{}' (slider {}, callback '{}'): {}", entry.GetMember("text", &text) && text.IsString() ? text.GetString() : "",
 				a_sliderID, callback.GetString(), DescribeSlider(a_menu, a_sliderID));
@@ -665,6 +887,116 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 	if (parts.empty())
 		return false;
 
+	// RaceMenu already resolves mod tag files to the actual parts on this slider.
+	std::vector<TagFilter> tags;
+	std::set<std::string>  tagKeys;
+	const auto             addFilter = [&](const std::string& a_name, const std::string& a_label) {
+		if (a_name.empty() || std::ranges::any_of(plugins, [&](const std::string& a_plugin) {
+				return _stricmp(a_plugin.c_str(), a_name.c_str()) == 0;
+			}))
+			return;
+		auto key = Lower(a_name);
+		if (!tagKeys.insert(key).second)
+			return;
+		const auto translated = TranslateLabel(a_movie, a_label);
+		tags.push_back({ std::move(key), translated.empty() || translated.starts_with('$') ? a_name : translated });
+	};
+	bool haveNativeTags = false;
+	if (haveParts) {
+		std::unordered_map<std::uint32_t, Part*> byStep;
+		for (auto& part : parts)
+			byStep.emplace(part.index, &part);
+		for (std::uint32_t i = 0; i < partList.GetArraySize(); ++i) {
+			RE::GFxValue item, index, source, names;
+			if (!partList.GetElement(i, &item) || !item.IsObject() || !item.GetMember("index", &index) || !index.IsNumber() ||
+				!item.GetMember("tags", &names) || !names.IsArray())
+				continue;
+			const auto step = index.GetNumber();
+			if (!(step >= 0.0 && step < kSaneListLength) || std::trunc(step) != step)
+				continue;
+			// The native array for custom parts starts at 0. Their slider starts at 1, with 0 reserved for its default.
+			const auto part = byStep.find(static_cast<std::uint32_t>(step) + (ours ? 1 : 0));
+			if (part == byStep.end())
+				continue;
+			if (item.GetMember("source", &source) && source.IsString() && !part->second->plugin.empty() &&
+				_stricmp(source.GetString(), part->second->plugin.c_str()) != 0)
+				continue;
+			for (std::uint32_t j = 0; j < names.GetArraySize(); ++j) {
+				RE::GFxValue name;
+				if (names.GetElement(j, &name) && name.IsString() && *name.GetString() &&
+					!std::ranges::any_of(plugins, [&](const std::string& plugin) { return _stricmp(plugin.c_str(), name.GetString()) == 0; })) {
+					haveNativeTags = true;
+					auto key = Lower(name.GetString());
+					if (std::ranges::find(part->second->tags, key) == part->second->tags.end())
+						part->second->tags.push_back(std::move(key));
+				}
+			}
+		}
+		// Keep RaceMenu's labels and order for the tags used by this slider's parts.
+		RE::GFxValue definitions;
+		if (partData.GetMember("tags", &definitions) && definitions.IsArray()) {
+			for (std::uint32_t i = 0; i < definitions.GetArraySize(); ++i) {
+				RE::GFxValue item, name, label;
+				if (!definitions.GetElement(i, &item) || !item.IsObject() || !item.GetMember("name", &name) || !name.IsString())
+					continue;
+				addFilter(name.GetString(), item.GetMember("label", &label) && label.IsString() ? label.GetString() : name.GetString());
+			}
+		}
+	}
+
+	// Older RaceMenu builds may have no native tag data. Also fill in untagged Unisexy copies.
+	for (auto& part : parts) {
+		const bool copy = part.editorID.ends_with(kUnisexySuffix);
+		if (!part.formID || !part.tags.empty() || (haveNativeTags && !copy))
+			continue;
+
+		const auto& files          = GetPartTagFiles();
+		const auto  addAssignments = [&](const auto& a_map, const auto& a_key) {
+			if (const auto found = a_map.find(a_key); found != a_map.end()) {
+				for (const auto& tag : found->second) {
+					if (std::ranges::find(part.tags, tag) == part.tags.end())
+						part.tags.push_back(tag);
+				}
+			}
+		};
+		addAssignments(files.assignments, part.formID);
+		if (part.original)
+			addAssignments(files.assignments, part.original);
+		if (!part.plugin.empty() && !part.editorID.empty()) {
+			const auto prefix   = Lower(part.plugin) + '|';
+			auto       editorID = Lower(part.editorID);
+			addAssignments(files.editorIDs, prefix + editorID);
+			if (copy) {
+				editorID.resize(editorID.size() - kUnisexySuffix.size());
+				addAssignments(files.editorIDs, prefix + editorID);
+			}
+		}
+		if (const auto labels = files.labels.find(part.kind); labels != files.labels.end()) {
+			for (const auto& tag : part.tags) {
+				if (const auto label = labels->second.find(tag); label != labels->second.end())
+					addFilter(tag, label->second);
+			}
+		}
+	}
+
+	// A tag pack can declare categories for parts absent from this race or sex's list.
+	std::set<std::string> usedTags;
+	for (const auto& part : parts) {
+		for (const auto& tag : part.tags) {
+			usedTags.insert(tag);
+			if (!tagKeys.contains(tag))
+				addFilter(tag, tag);
+		}
+	}
+	std::erase_if(tags, [&](const TagFilter& a_tag) { return !usedTags.contains(a_tag.name); });
+
+	// Order hair rows once, before applying search, favourites or plugin grouping. Keep the game's slider index on each row.
+	if (std::ranges::all_of(parts, [](const Part& a_part) { return a_part.kind == kKindHair; })) {
+		std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) {
+			return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+		});
+	}
+
 	RE::GFxValue position, text;
 	const double at = entry.GetMember("position", &position) && position.IsNumber() ? position.GetNumber() : 0.0;
 
@@ -672,6 +1004,8 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 		std::scoped_lock lock(_lock);
 		_title    = entry.GetMember("text", &text) && text.IsString() ? PlainName(TranslateLabel(a_movie, text.GetString())) : "";
 		_parts    = std::move(parts);
+		_tags     = std::move(tags);
+		_tagsOpen = false;
 		_plugins.clear();
 		for (const auto& name : plugins)
 			_plugins.push_back({ name, false });
@@ -690,14 +1024,18 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 		_acceptAsk.reset();
 		_cancelAsk        = false;
 		_search.clear();
-		_searchActive      = false;
+		_searchActive     = false;
 		_scrollToSelected = true;
 		_comparing        = false;
 		if (!std::exchange(_favouritesLoaded, true))
 			LoadFavourites();
 		_openedAt         = FUCK::GetTime();
 		_open             = true;
-		logger::info("Part picker: {} parts for '{}'", _parts.size(), _title);
+		const auto tagged       = std::ranges::count_if(_parts, [](const Part& a_part) { return !a_part.tags.empty(); });
+		auto       copies       = _parts | std::views::filter([](const Part& a_part) { return a_part.editorID.ends_with(kUnisexySuffix); });
+		const auto taggedCopies = std::ranges::count_if(copies, [](const Part& a_part) { return !a_part.tags.empty(); });
+		logger::info("Part picker: {} parts ({} tagged, {} of {} Unisexy copies tagged) and {} tags for '{}'",
+			_parts.size(), tagged, taggedCopies, std::ranges::distance(copies), _tags.size(), _title);
 	}
 
 	// Out of the way, as RaceMenu's own panels put them, so the list doesn't show through and its tabs can't be stepped beneath
@@ -789,7 +1127,7 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 	if (open && cancel) {
 		std::string   callback;
 		double        sliderID = 0.0;
-		std::uint32_t initial = 0, sent = 0;
+		std::uint32_t initial  = 0, sent = 0;
 		{
 			std::scoped_lock lock(_lock);
 			callback = _callback;
@@ -838,7 +1176,7 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 void RacePartPicker::OnRaceMenuClose()
 {
 	std::scoped_lock lock(_lock);
-	_open = false;
+	_open         = false;
 	_searchActive = false;
 	_askFor.reset();
 	_previewAsk.reset();
@@ -885,8 +1223,6 @@ void RacePartPicker::Draw()
 	const bool  settled = FUCK::GetTime() - _openedAt >= kSettle;
 
 	const bool focusSearch = settled && RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
-	if (settled && !focusSearch)
-		TypeIntoSearch(_search);
 
 	const bool        anyOn    = std::ranges::any_of(_plugins, &PluginFilter::on);
 	const auto        pluginOn = [&](const std::string& a_plugin) {
@@ -902,13 +1238,16 @@ void RacePartPicker::Draw()
 	const float  leftW   = std::max(FUCK::Scale(140.0f), avail.x - rightW - spacing);
 	const float  columnH = std::max(line * 6.0f, avail.y - line * 2.4f);
 
-	std::size_t                  shown      = 0;
-	const Part*                  chosenPart = nullptr;
+	std::size_t                  shown              = 0;
+	const Part*                  chosenPart         = nullptr;
 	std::optional<std::uint32_t> focused;  // the row the keys or the pad are on
 	bool                         activeBeforeSearch = false;
 	const bool                   tabPressed         = FUCK::IsKeyPressed(ImGuiKey_Tab, false);
-	bool                         tabLeavesSearch   = false;
-	bool                         searchSubmitted  = false;
+	bool                         tabLeavesSearch    = false;
+	bool                         searchSubmitted    = false;
+	bool                         filtersFocused     = false;
+	ImGuiID                      partsPane          = 0;
+	ImGuiID                      filtersPane        = 0;
 
 	FUCK::BeginChild("##RACE_PartLeft", ImVec2(leftW, columnH), false);
 	{
@@ -918,8 +1257,8 @@ void RacePartPicker::Draw()
 		tabLeavesSearch    = tabPressed && _searchActive && activeBeforeSearch;
 
 		// Leave the active ID unsubmitted for this frame so ImGui ends the edit with the filter text intact
-		const char* searchId = tabLeavesSearch ? "##RACE_PartSearchLeave" : "##RACE_PartSearch";
-		bool searchActive = false;
+		const char* searchId     = tabLeavesSearch ? "##RACE_PartSearchLeave" : "##RACE_PartSearch";
+		bool        searchActive = false;
 		searchSubmitted = RaceWidget::SearchBox(searchId, &_search, FUCK::GetContentRegionAvail().x, "$RACE_PartsSearchTip"_T,
 			ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, focusSearch);
 		_searchActive = searchActive;
@@ -928,7 +1267,8 @@ void RacePartPicker::Draw()
 		FUCK::BeginDisabled(focusSearch);
 		// The parts by plugin, each under a header that folds, as FUCK's sidebar has its groups, in a list whose headers stay put
 		FUCK::BeginStickyList("##RACE_PartList", ImVec2(0.0f, 0.0f));
-		if (searchSubmitted) {
+		partsPane = FUCK::BeginNavPane();
+		if (searchSubmitted || (_scrollToSelected && !focusSearch && !_searchActive)) {
 			FUCK::SetWindowFocus();
 			FUCK::SetNavCursorVisible(true);
 		}
@@ -938,14 +1278,17 @@ void RacePartPicker::Draw()
 
 		// Group matching parts in the same case-insensitive plugin order as the filters
 		std::vector<std::pair<std::string, std::vector<const Part*>>> groups;
-		std::vector<std::uint32_t>                                     visible;
+		std::vector<std::uint32_t>                                    visible;
 		for (const auto& part : _parts) {
 			if (part.index == _selected)
 				chosenPart = &part;
-			if (!pluginOn(part.plugin) || (!needle.empty() && part.search.find(needle) == std::string::npos) ||
+			const bool matchesTags = std::ranges::all_of(_tags, [&](const TagFilter& tag) {
+				return !tag.on || std::ranges::find(part.tags, tag.name) != part.tags.end();
+			});
+			if (!pluginOn(part.plugin) || !matchesTags || (!needle.empty() && part.search.find(needle) == std::string::npos) ||
 				(_favouritesOnly && !_favourites.contains(part.favourite)))
 				continue;
-			// One group in the game's order without headers
+			// One group without headers, preserving the parts list's order
 			const std::string& key = _pluginHeaders ? part.plugin : kNoGroup;
 			auto               it  = std::ranges::find(groups, key, &std::pair<std::string, std::vector<const Part*>>::first);
 			if (it == groups.end())
@@ -1003,9 +1346,8 @@ void RacePartPicker::Draw()
 				}
 				// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
 				if (chosen && _scrollToSelected && !focusSearch && !_searchActive) {
-					FUCK::SetScrollHereY(0.5f);
-					FUCK::SetItemDefaultFocus();
 					FUCK::SetKeyboardFocusHere(-1);
+					FUCK::SetScrollHereY(0.5f);
 					_scrollToSelected = false;
 				}
 				if (focusRow && (chosen || focusFirst)) {
@@ -1035,11 +1377,12 @@ void RacePartPicker::Draw()
 		// Preview where keyboard or pad focus lands, a frame after the press. A click on the row already selects it.
 		// Leave the selection alone when a click on the star changes focus
 		const bool clicking = FUCK::IsMouseDown(ImGuiMouseButton_Left) || FUCK::IsMouseDown(ImGuiMouseButton_Right);
-		if (settled && !focusSearch && !clicking && focused && focused != _navFocus && *focused != _selected) {
+		if (settled && !focusSearch && !_searchActive && !clicking && focused && focused != _navFocus && *focused != _selected) {
 			_selected   = *focused;
 			_previewAsk = *focused;
 		}
-		_navFocus = focused;
+		if (settled || (focused && *focused == _selected))
+			_navFocus = focused;
 
 		// A random one of those showing, other than the one chosen
 		if (_randomAsk && settled) {
@@ -1067,11 +1410,24 @@ void RacePartPicker::Draw()
 	{
 		FUCK::Header("$RACE_PartsFilter"_T);
 		FUCK::BeginChild("##RACE_PartPlugins", ImVec2(0.0f, 0.0f), true);
+		filtersPane = FUCK::BeginNavPane();
 		// A little smaller, so longer plugin names fit the narrow column
 		FUCK::PushScale(0.85f);
 		(void)FUCK::Checkbox("$RACE_PartsFavourites"_T, &_favouritesOnly, false, false);
 		if (FUCK::Checkbox("$RACE_PartsPluginHeaders"_T, &_pluginHeaders, false, false))
 			SaveFavourites();
+		if (!_tags.empty()) {
+			FUCK::SetNextItemOpen(_tagsOpen);
+			_tagsOpen = FUCK::TreeNode("$RACE_PartsTags"_T);
+			if (_tagsOpen) {
+				for (auto& tag : _tags) {
+					FUCK::PushID(tag.name.c_str());
+					(void)FUCK::Checkbox(tag.label.c_str(), &tag.on, false, false);
+					FUCK::PopID();
+				}
+				FUCK::TreePop();
+			}
+		}
 		FUCK::Separator();
 		const float boxW = FUCK::GetFrameHeight() + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing).x;
 		for (auto& plugin : _plugins) {
@@ -1082,6 +1438,7 @@ void RacePartPicker::Draw()
 				FUCK::SetTooltip(plugin.name.c_str());
 			FUCK::PopID();
 		}
+		filtersFocused = FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
 		FUCK::PopScale();
 		FUCK::EndChild();
 	}
@@ -1111,7 +1468,7 @@ void RacePartPicker::Draw()
 	if (measuring)
 		FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
 	const auto hintFlags = FUCK::HotkeyFlags::kAlignNear | FUCK::HotkeyFlags::kLabelRight | FUCK::HotkeyFlags::kCtrlToRebind |
-	                           FUCK::HotkeyFlags::kAlwaysHighlight | FUCK::HotkeyFlags::kRegularLabel;
+	                       FUCK::HotkeyFlags::kAlwaysHighlight | FUCK::HotkeyFlags::kRegularLabel;
 	const float hintsX = FUCK::GetCursorScreenPos().x;
 	const float s      = _hintScale;
 	if (FUCK::DrawManagedHotkey("$RACE_PartsAccept"_T, AcceptKey(), hintFlags, s, s) && settled && !searchSubmitted)
@@ -1133,8 +1490,8 @@ void RacePartPicker::Draw()
 	if (settled) {
 		// Enter and Esc can end an edit in InputText. Leave that press with the field
 		const bool editing = focusSearch || searchSubmitted || activeBeforeSearch || FUCK::IsAnyItemActive();
-		if (!editing && ((FUCK::IsKeyPressed(ImGuiKey_E, false) && _search.empty()) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) ||
-						   FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
+		if (!editing && !filtersFocused && RaceWidget::CanFocusSearch() &&
+			(FUCK::IsKeyPressed(ImGuiKey_E, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) || FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
 			_acceptAsk = _selected;
 
 		// With the field unfocused, Esc clears the search first
@@ -1159,6 +1516,8 @@ void RacePartPicker::Draw()
 	}
 
 	FUCK::EndDisabled();
+	if (settled && !focusSearch && !_searchActive && !searchSubmitted)
+		FUCK::NavHandoff(partsPane, filtersPane);
 	FUCK::PopItemFlag();
 }
 

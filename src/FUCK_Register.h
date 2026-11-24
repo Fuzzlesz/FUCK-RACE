@@ -19,7 +19,7 @@ public:
 
 	bool OnAsyncInput(const void* a_event) override
 	{
-		if (!a_event || FUCK::IsMenuOpen())
+		if (!a_event || FUCK::IsMenuOpen() || RacePresets::GetSingleton()->IsHeadImportDialogOpen())
 			return false;
 
 		struct BackPress
@@ -86,7 +86,14 @@ public:
 
 	void Draw() override
 	{
-		RaceWidget::GetSingleton()->Draw();
+		auto* widget = RaceWidget::GetSingleton();
+		const bool fittingRoom = widget->IsFittingRoomOpen() && !widget->IsRaceMenuOpen();
+		// Fitting Room uses Tab to go back. The widget still accepts mouse and gamepad navigation.
+		if (fittingRoom)
+			FUCK::PushItemFlag(FUCK::ItemFlags::kNoTabStop, true);
+		widget->Draw();
+		if (fittingRoom)
+			FUCK::PopItemFlag();
 
 		// Detect click outside to close the inline settings panel
 		bool isMouseDown = FUCK::IsInputDown(RACE::Keys::kMouse_Left) || FUCK::IsInputDown(RACE::Keys::kMouse_Right);
@@ -108,7 +115,7 @@ public:
 
 	bool IsOpen() const override
 	{
-		return RaceWidget::GetSingleton()->IsOpen();
+		return RaceWidget::GetSingleton()->IsOpen() && !RacePresets::GetSingleton()->IsHeadImportDialogOpen();
 	}
 
 	void SetOpen(bool /*a_open*/) override {}
@@ -124,6 +131,9 @@ public:
 			FUCK::WindowFlags::kEditable        |
 			FUCK::WindowFlags::kScalable        |
 			FUCK::WindowFlags::kAnchorRight     ;
+
+		if (RaceWidget::GetSingleton()->IsFittingRoomOpen() && !RaceWidget::GetSingleton()->IsRaceMenuOpen())
+			flags = flags | FUCK::WindowFlags::kNoFocusOnAppearing;
 
 		if (!FUCK::IsMenuOpen()) {
 			ImVec2 mouse   = FUCK::GetMousePos();
@@ -174,7 +184,8 @@ public:
 
 	bool IsOpen() const override
 	{
-		return RaceEquipManager::GetSingleton()->IsWindowOpen() && RaceWidget::GetSingleton()->IsVisible();
+		return RaceEquipManager::GetSingleton()->IsWindowOpen() && RaceWidget::GetSingleton()->IsVisible() &&
+		       !RacePresets::GetSingleton()->IsHeadImportDialogOpen();
 	}
 
 	void SetOpen(bool a_open) override
@@ -242,7 +253,8 @@ public:
 
 	bool IsOpen() const override
 	{
-		return RaceLightManager::GetSingleton()->IsWindowOpen() && RaceWidget::GetSingleton()->IsVisible();
+		return RaceLightManager::GetSingleton()->IsWindowOpen() && RaceWidget::GetSingleton()->IsVisible() &&
+		       !RacePresets::GetSingleton()->IsHeadImportDialogOpen();
 	}
 
 	void SetOpen(bool a_open) override
@@ -329,7 +341,7 @@ public:
 		if (RaceWidget::GetSingleton()->IsJournalOpen())
 			return flags;
 
-		flags = flags | FUCK::WindowFlags::kFadeIn;
+		flags = flags | FUCK::WindowFlags::kFadeIn | FUCK::WindowFlags::kWASDNavigation;
 
 		// Nothing taken while RaceMenu's own panels are still going, so they finish under it
 		if (RacePresets::GetSingleton()->IsSettling())
@@ -340,12 +352,20 @@ public:
 			return flags;
 
 		// The game keeps the mouse off the window, so the camera can still be turned beside it
-		ImVec2 mouse   = FUCK::GetMousePos();
-		const bool   hovered = mouse.x <= _lastPos.x + _lastSize.x;
-		// Give ImGui Space even when the mouse is off the panel, so it can focus the search.
-		const bool focusSearch = FUCK::IsInputDown(static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kSpacebar)) &&
-		                         RaceWidget::CanFocusSearch();
-		if (!hovered && !focusSearch && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
+		ImVec2     mouse   = FUCK::GetMousePos();
+		const bool hovered = mouse.x <= _lastPos.x + _lastSize.x;
+
+		// Keep the panel's shortcuts available when the mouse is beside it.
+		using Keyboard = RE::BSWin32KeyboardDevice::Key;
+		constexpr Keyboard keys[]{
+			Keyboard::kSpacebar, Keyboard::kR, Keyboard::kF3, Keyboard::kF9,
+			Keyboard::kW, Keyboard::kA, Keyboard::kS, Keyboard::kD, Keyboard::kE,
+			Keyboard::kUp, Keyboard::kDown, Keyboard::kLeft, Keyboard::kRight, Keyboard::kEnter, Keyboard::kKP_Enter
+		};
+		const bool panelShortcut = RaceWidget::CanFocusSearch() && std::ranges::any_of(keys, [](Keyboard a_key) {
+			return FUCK::IsInputDown(static_cast<std::uint32_t>(a_key));
+		});
+		if (!hovered && !panelShortcut && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
 			flags = flags | FUCK::WindowFlags::kPassInputToGame;
 
 		return flags;
@@ -411,7 +431,9 @@ public:
 		                   FUCK::WindowFlags::kNoResize        |
 		                   FUCK::WindowFlags::kCustomPosition  |
 		                   FUCK::WindowFlags::kIgnoreUserScale;
-		return RaceWidget::GetSingleton()->IsJournalOpen() ? flags : flags | FUCK::WindowFlags::kFadeInQuick;
+		return RaceWidget::GetSingleton()->IsJournalOpen() ?
+		           flags :
+		           flags | FUCK::WindowFlags::kFadeInQuick | FUCK::WindowFlags::kWASDNavigation | FUCK::WindowFlags::kEActivate;
 	}
 
 	// As wide as the Presets panel, RaceMenu's slider panel with a little room

@@ -27,6 +27,7 @@ namespace
 		{ "ShowAdvanced",      &WidgetSettings::showAdvanced      },
 		{ "ShowFov",           &WidgetSettings::showFov           },
 		{ "ReplacePresets",    &WidgetSettings::replacePresets    },
+		{ "PairPresetHead",    &WidgetSettings::pairPresetHead   },
 		{ "MatchRaceSex",      &WidgetSettings::matchRaceSex      },
 	} };
 }

@@ -45,11 +45,17 @@ namespace PresetJson
 		std::optional<std::uint32_t> hairColor;  // RGB
 	};
 
+	struct JslotMod
+	{
+		std::string name;
+	};
+
 	struct Jslot
 	{
 		JslotActor               actor;
 		std::vector<JslotPart>   headParts;
 		std::vector<JslotTint>   tintInfo;
+		std::vector<JslotMod>    mods;      // older presets list plugin objects
 		std::vector<std::string> modNames;  // the plugins it uses, as RaceMenu lists them
 	};
 }
@@ -58,6 +64,22 @@ namespace
 {
 	// RaceMenu's own folder, as its file dialog has it, from the game's folder
 	constexpr const char* kPresetsDir = "Data\\SKSE\\Plugins\\CharGen\\Presets";
+
+	constexpr const char* kCharGenDir = "Data\\SKSE\\Plugins\\CharGen";
+	constexpr int         kSculptMode = 3;
+	constexpr ImVec4      kPairedHeadColour{ 0.45f, 0.90f, 0.55f, 1.0f };
+
+	std::string PairedHeadPath(const std::string& a_rel)
+	{
+		auto nif = fs::path(a_rel).replace_extension(".nif");
+		// Prefer a NIF bundled with the preset, then a matching CharGen export.
+		for (const auto& path : { fs::path(kPresetsDir) / nif, fs::path(kCharGenDir) / nif, fs::path(kCharGenDir) / nif.filename() }) {
+			std::error_code error;
+			if (fs::is_regular_file(path, error))
+				return path.string();
+		}
+		return {};
+	}
 
 	constexpr int kPortraitSize  = 320;
 	constexpr int kPortraitShown = 256;  // its tooltip's width before the resolution scale, drawn finer than it's shown
@@ -410,7 +432,8 @@ namespace
 
 	// Read the .jslot for race and sex clues, since RaceMenu's preset reader only gives us the names of the parts.
 	// Eyes or brows can narrow down the races when several share a face. Return false if the .jslot can't be read
-	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex)
+	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex,
+		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr)
 	{
 		const auto preset = ReadJslot(a_file);
 		if (!preset)
@@ -430,6 +453,23 @@ namespace
 		};
 
 		auto*                         dataHandler = RE::TESDataHandler::GetSingleton();
+		if (a_mods && a_missing) {
+			const auto addMod = [&](const std::string& name) {
+				if (name.empty() || std::ranges::any_of(*a_mods, [&](const auto& mod) { return _stricmp(mod.c_str(), name.c_str()) == 0; }))
+					return;
+				a_mods->push_back(name);
+				if (dataHandler && !dataHandler->LookupLoadedModByName(name) && !dataHandler->LookupLoadedLightModByName(name))
+					a_missing->push_back(name);
+			};
+			for (const auto& name : preset->modNames)
+				addMod(name);
+			for (const auto& mod : preset->mods)
+				addMod(mod.name);
+			for (const auto& part : preset->headParts) {
+				if (const auto bar = part.formIdentifier.rfind('|'); bar != std::string::npos)
+					addMod(part.formIdentifier.substr(0, bar));
+			}
+		}
 		RE::BGSHeadPart*              face        = nullptr;
 		std::vector<RE::BGSHeadPart*> others;
 		for (const auto& part : preset->headParts) {
@@ -713,7 +753,7 @@ bool RacePresets::IsOnTab() const
 bool RacePresets::IsWindowOpen() const
 {
 	// Begin the overlay partway through the panel fade. Passing quickly through the tab skips the overlay
-	return IsOnTab() && SteadySeconds() - _onTabAt.load() >= kWindowIn;
+	return IsOnTab() && !IsHeadImportDialogOpen() && SteadySeconds() - _onTabAt.load() >= kWindowIn;
 }
 
 bool RacePresets::IsSettling() const
@@ -812,6 +852,7 @@ void RacePresets::Scan()
 			entry.rel         = rel.string();
 			entry.name        = it->path().stem().string();
 			entry.folder      = fs::path(entry.rel).parent_path().string();
+			entry.pairedHead  = PairedHeadPath(entry.rel);
 			entry.portrait    = PortraitPath(entry.rel);
 			entry.fileTime    = WriteTime(it->path());
 			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >= entry.fileTime;  // remade once edited
@@ -988,6 +1029,151 @@ void RacePresets::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuIn
 	presetEditor.SetMember("ShowAll", handler);
 }
 
+namespace
+{
+	// The native importer expects a source geometry index for each destination mesh, in editor order.
+	// Auto-apply only when every morphable mesh has exactly one name and vertex-count match.
+	bool ImportMatchedHead(RE::GFxMovieView* a_movie, RE::GFxValue& a_editor, RE::GFxValue& a_source)
+	{
+		RE::GFxValue meshWindow, destination, charGen;
+		if (!a_editor.GetMember("meshWindow", &meshWindow) || !meshWindow.IsObject() ||
+			!meshWindow.Invoke("GetInternalMeshes", &destination, nullptr, 0) || !destination.IsArray() ||
+			!GetCharGen(a_movie, charGen))
+			return false;
+
+		RE::GFxValue matches;
+		a_movie->CreateArray(&matches);
+		std::set<double> used;
+		for (std::uint32_t i = 0; i < destination.GetArraySize(); ++i) {
+			RE::GFxValue mesh, index, name, vertices, morphable;
+			if (!destination.GetElement(i, &mesh) || !mesh.IsObject() ||
+				!mesh.GetMember("meshIndex", &index) || !index.IsNumber() || index.GetNumber() != i ||
+				!mesh.GetMember("morphable", &morphable) || !morphable.IsBool())
+				return false;
+			if (!morphable.GetBool()) {
+				matches.PushBack(RE::GFxValue(-1.0));
+				continue;
+			}
+			if (!mesh.GetMember("name", &name) || !name.IsString() || !*name.GetString() ||
+				!mesh.GetMember("vertices", &vertices) || !vertices.IsNumber() || vertices.GetNumber() <= 0.0)
+				return false;
+
+			std::optional<double> match;
+			for (std::uint32_t j = 0; j < a_source.GetArraySize(); ++j) {
+				RE::GFxValue part, partName, count, geometry;
+				if (!a_source.GetElement(j, &part) || !part.IsObject() ||
+					!part.GetMember("name", &partName) || !partName.IsString() ||
+					_stricmp(name.GetString(), partName.GetString()) != 0 ||
+					!part.GetMember("vertices", &count) || !count.IsNumber() || count.GetNumber() != vertices.GetNumber() ||
+					!part.GetMember("gIndex", &geometry) || !geometry.IsNumber())
+					continue;
+				const double value = geometry.GetNumber();
+				if (match || !std::isfinite(value) || value < 0.0 || std::trunc(value) != value)
+					return false;
+				match = value;
+			}
+			if (!match || !used.insert(*match).second)
+				return false;
+			matches.PushBack(RE::GFxValue(*match));
+		}
+		if (used.empty() || !charGen.Invoke("LoadImportedHead", nullptr, &matches, 1))
+			return false;
+
+		charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
+		return true;
+	}
+}
+
+void RacePresets::FinishHeadImport(bool a_keepEditor)
+{
+	if (_headImportEditor.IsObject()) {
+		RE::GFxValue empty;
+		_headImportMovie->CreateArray(&empty);
+		_headImportEditor.SetMember("_importData", empty);
+		if (a_keepEditor) {
+			RE::GFxValue charGen;
+			if (GetCharGen(_headImportMovie.get(), charGen))
+				charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
+		} else {
+			_headImportEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
+		}
+	}
+	_headImportEditor     = RE::GFxValue();
+	_headImportMovie      = nullptr;
+	_headImportDialogOpen = false;
+}
+
+bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode)
+{
+	// RaceMenu clears the active dialog before it fades out. Its file chooser opens the matcher at
+	// the end of that fade, so wait for the dialog clip to go away before unloading the meshes.
+	const auto dialogPresent = [a_movie] {
+		RE::GFxValue dialog;
+		return a_movie->GetVariable(&dialog, "_root.dialog") && dialog.IsDisplayObject();
+	};
+
+	if (IsHeadImportDialogOpen()) {
+		if (dialogPresent())
+			return true;
+		FinishHeadImport(a_mode == kSculptMode);
+	}
+	if (!_headImport || dialogPresent())
+		return false;
+
+	const auto path = std::move(*_headImport);
+	_headImport.reset();
+	if (a_mode != 1)
+		return false;
+
+	RE::GFxValue editor, wireframe, meshWindow, ready, destination;
+	bool opened = false;
+	if (a_menuInstance.GetMember("vertexEditor", &editor) && editor.IsObject() &&
+		editor.HasMember("unloadAssets") &&
+		editor.HasMember(path.empty() ? "onImportHeadClicked" : "onImportFile") &&
+		editor.HasMember("onImportDialogClosed") &&
+		editor.GetMember("wireframeDisplay", &wireframe) && wireframe.IsObject() &&
+		editor.GetMember("meshWindow", &meshWindow) && meshWindow.IsObject()) {
+		_headImportMovie  = RE::GPtr<RE::GFxMovieView>(a_movie);
+		_headImportEditor = editor;
+
+		// Use Sculpt's own setup and teardown. Its mesh list and importer work while the panel is hidden.
+		if (wireframe.Invoke("loadAssets", &ready, nullptr, 0) && ready.IsBool() && ready.GetBool() &&
+			meshWindow.Invoke("loadAssets", nullptr, nullptr, 0) &&
+			meshWindow.Invoke("GetInternalMeshes", &destination, nullptr, 0) &&
+			destination.IsArray() && destination.GetArraySize() > 0) {
+			if (path.empty()) {
+				opened = editor.Invoke("onImportHeadClicked", nullptr, nullptr, 0) && dialogPresent();
+			} else {
+				const fs::path file(path);
+				RE::GFxValue event, directory, filename, meshes;
+				a_movie->CreateObject(&event);
+				a_movie->CreateString(&directory, file.parent_path().string().c_str());
+				a_movie->CreateString(&filename, file.filename().string().c_str());
+				event.SetMember("directoryPath", directory);
+				event.SetMember("input", filename);
+				if (editor.Invoke("onImportFile", nullptr, &event, 1) &&
+					editor.GetMember("_importData", &meshes) && meshes.IsArray() && meshes.GetArraySize() > 0) {
+					if (ImportMatchedHead(a_movie, editor, meshes)) {
+						FinishHeadImport();
+						return false;
+					}
+					opened = editor.Invoke("onImportDialogClosed", nullptr, nullptr, 0) && dialogPresent();
+				}
+			}
+		}
+	}
+	if (opened) {
+		_searchActive         = false;
+		_headImportDialogOpen = true;
+		return true;
+	}
+
+	FinishHeadImport();
+	logger::warn("Presets: could not open the head import");
+	Note("$RACE_PresetImportHeadFailed"_T, true);
+	return false;
+}
+
 void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode)
 {
 	if (RaceWidget::GetSingleton()->IsJournalOpen()) {
@@ -998,6 +1184,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	if (a_mode == 1 && _lastMode != 1)
 		_onTabAt = SteadySeconds();
 	_lastMode = a_mode;
+	if (AdvanceHeadImport(a_movie, a_menuInstance, a_mode))
+		return;
 
 	// RaceMenu's panel edge, measured while its slider list is on screen, so this panel can match its width, themes included. Not while
 	// the part picker has it out of the way or it's sliding back, as it would measure part way
@@ -1075,24 +1263,26 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		if (_pendingLoad || _framingHeldUntil >= 0.0)
 			RaceCamera::GetSingleton()->HoldFraming(false);
 		_pendingLoad.reset();
+		_pairedHeadAfterLoad.clear();
 		_framingHeldUntil = -1.0;
 		return;
 	}
 
-	bool                       scan = false;
-	std::optional<std::string> load, save, duplicate, remove, retry;
+	bool                                               scan   = false;
+	std::optional<std::string>                         load, save, duplicate, remove, retry;
 	std::optional<std::pair<std::string, std::string>> rename;
-	bool                       remake = false;
+	bool                                               remake = false, importHead = false;
 	{
 		std::scoped_lock lock(_lock);
-		scan      = std::exchange(_scanAsk, false);
-		load      = std::exchange(_loadAsk, std::nullopt);
-		save      = std::exchange(_saveAsk, std::nullopt);
-		remake    = std::exchange(_remakeAsk, false);
-		duplicate = std::exchange(_duplicateAsk, std::nullopt);
-		remove    = std::exchange(_deleteAsk, std::nullopt);
-		retry     = std::exchange(_retryAsk, std::nullopt);
-		rename    = std::exchange(_renameAsk, std::nullopt);
+		scan       = std::exchange(_scanAsk, false);
+		load       = std::exchange(_loadAsk, std::nullopt);
+		save       = std::exchange(_saveAsk, std::nullopt);
+		remake     = std::exchange(_remakeAsk, false);
+		importHead = std::exchange(_importHeadAsk, false);
+		duplicate  = std::exchange(_duplicateAsk, std::nullopt);
+		remove     = std::exchange(_deleteAsk, std::nullopt);
+		retry      = std::exchange(_retryAsk, std::nullopt);
+		rename     = std::exchange(_renameAsk, std::nullopt);
 	}
 
 	if (rename) {
@@ -1138,6 +1328,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 	// The framing held from the ask until the new head's built, so the switch and the load show as one move of the camera
 	if (load) {
+		_pairedHeadAfterLoad.clear();
 		_pendingLoad = PendingLoad{ *load, _raceSexSafe && Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
 		_framingHeldUntil = -1.0;
@@ -1162,6 +1353,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 				Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, fs::path(rel).stem().string()), true);
 				RaceCamera::GetSingleton()->HoldFraming(false);
 			} else if (LoadPreset(a_movie, a_menuInstance, rel)) {
+				if (Prefs().pairPresetHead)
+					_pairedHeadAfterLoad = PairedHeadPath(rel);
 				_framingHeldUntil = _clock + kFramingHoldMax;
 				_framingLoadedAt  = _clock;
 				_framingStillFor  = 0.0;
@@ -1190,8 +1383,15 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		if (((_framingRebuilt || since >= kFramingNoRebuild) && since >= kFramingSettle && _framingStillFor >= kFramingStill) || _clock >= _framingHeldUntil) {
 			RaceCamera::GetSingleton()->HoldFraming(false);
 			_framingHeldUntil = -1.0;
+			if (!_pairedHeadAfterLoad.empty()) {
+				if (Prefs().pairPresetHead)
+					_headImport = std::move(_pairedHeadAfterLoad);
+				_pairedHeadAfterLoad.clear();
+			}
 		}
 	}
+	if (importHead && !_headImport && !_pendingLoad && _pairedHeadAfterLoad.empty())
+		_headImport.emplace();
 
 	// A new preset, or one saved over, gets its portrait made like any missing one
 	if (save && SavePreset(a_movie, *save)) {
@@ -1213,13 +1413,17 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 void RacePresets::OnRaceMenuClose()
 {
 	RaceCamera::GetSingleton()->HoldFraming(false);
+	FinishHeadImport();
 
 	std::scoped_lock lock(_lock);
 	StopPortraits();
 
 	_pendingLoad.reset();
 	_loadAsk.reset();
-	_searchActive = false;
+	_headImport.reset();
+	_importHeadAsk = false;
+	_pairedHeadAfterLoad.clear();
+	_searchActive     = false;
 	_framingHeldUntil = -1.0;
 
 	// Movie updates stop on close, so let the copies have their grace period and delete them on the game's thread
@@ -1255,27 +1459,13 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 
 		std::vector<RE::TESRace*> races;
 		int                       sex     = -1;
-		const bool                damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex);
-
 		std::vector<std::string> mods, missing;
-		if (ok) {
-			RE::GFxValue array;
-			if (out.GetMember("mods", &array) && array.IsArray()) {
-				for (std::uint32_t i = 0; i < array.GetArraySize(); ++i) {
-					RE::GFxValue mod, name, index;
-					if (!array.GetElement(i, &mod) || !mod.GetMember("name", &name) || !name.IsString())
-						continue;
-					mods.emplace_back(name.GetString());
-					// skee marks a plugin that isn't loaded with index 255
-					if (mod.GetMember("loadedIndex", &index) && index.IsNumber() && index.GetNumber() == 255.0)
-						missing.emplace_back(name.GetString());
-				}
-			}
-		}
+		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing);
 
 		std::scoped_lock lock(_lock);
 		if (auto* entry = Find(rel)) {
 			entry->read        = true;
+			entry->bodyRead    = true;
 			entry->mods        = std::move(mods);
 			entry->missingMods = std::move(missing);
 			entry->headParts   = ok ? ArraySize(out, "headParts") : 0;
@@ -1723,7 +1913,7 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 	if (!actor)
 		return false;
 
-	const bool disabled = a_copy.ref->IsDisabled();
+	const bool  disabled        = a_copy.ref->IsDisabled();
 	static bool loggedPlacement = false;
 	if (!std::exchange(loggedPlacement, true))
 		logger::info("Presets: portrait copy placed with forcePersist=false (disabled={}, 3D loaded={})", disabled, a_copy.ref->Is3DLoaded());
@@ -1745,7 +1935,7 @@ void RacePresets::RemoveCopy(Copy& a_copy)
 		LetGo(std::move(a_copy.ref));
 	a_copy.hair = nullptr;
 	a_copy.rel.clear();
-	a_copy.step = Step::kIdle;
+	a_copy.step    = Step::kIdle;
 	a_copy.dressed = 0;  // answers still on their way belong to a portrait that's gone
 	a_copy.drawn   = 0;
 }
@@ -1991,7 +2181,9 @@ void RacePresets::StepCopy(Copy& a_copy)
 
 void RacePresets::DrawWindow()
 {
-	// Text and spacing at FUCK's own size, as the part picker has them. The cards keep theirs, set by the resolution alone
+	// Match the picker list's text size. Cards still fill the panel width.
+	constexpr float scale = 0.9f;
+	FUCK::PushScale(scale);
 	const float line = FUCK::GetFrameHeightWithSpacing();
 
 	// The pad drives the cards without RB held, LT and RT still stepping RaceMenu's tabs
@@ -2000,9 +2192,9 @@ void RacePresets::DrawWindow()
 	// The release may never reach FUCK, so go by time
 	{
 		constexpr double kTabStepSettle = 0.15;
-		const int        step = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && !FUCK::IsInputDown(RACE::Keys::kGP_RB) ?
-		                            (FUCK::IsKeyPressed(ImGuiKey_GamepadR2, false) ? 1 : FUCK::IsKeyPressed(ImGuiKey_GamepadL2, false) ? -1 : 0) :
-		                            0;
+		const int        step           = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && !FUCK::IsInputDown(RACE::Keys::kGP_RB) ?
+		                                  (FUCK::IsKeyPressed(ImGuiKey_GamepadR2, false) ? 1 : FUCK::IsKeyPressed(ImGuiKey_GamepadL2, false) ? -1 : 0) :
+		                                  0;
 		std::scoped_lock lock(_lock);
 		if (_tabStepsFrom < 0.0)
 			_tabStepsFrom = FUCK::GetTime() + kTabStepSettle;
@@ -2010,21 +2202,66 @@ void RacePresets::DrawWindow()
 			_tabStepAsk = step;
 	}
 
-	FUCK::Header("$RACE_PresetsTitle"_T);
+	// Leave room for the checkbox even when the selected preset has no paired head.
+	bool hasPairedHead = false;
+	{
+		std::scoped_lock lock(_lock);
+		const auto* selected = Find(_selected);
+		hasPairedHead = selected && !selected->pairedHead.empty();
+	}
+	const float textHeight  = FUCK::GetTextLineHeight();
+	const float widgetScale = textHeight / 30.0f;
+	const float rowHeight   = std::max({ FUCK::GetFrameHeight(), textHeight + 14.0f * widgetScale, std::round(36.0f * widgetScale) });
+	FUCK::Dummy(ImVec2(0.0f, 16.0f * widgetScale));
+	const ImVec2 row   = FUCK::GetCursorScreenPos();
+	const float  right = row.x + FUCK::GetContentRegionAvail().x;
+	FUCK::BeginGroup();
+	FUCK::Dummy(ImVec2(0.0f, rowHeight));
+	FUCK::SameLine(0.0f, 0.0f);
+	FUCK::PushFontScaled(FUCK::GetFont(FUCK::Font::kLarge), scale);
+	const float titleY = std::floor(std::max(0.0f, rowHeight - FUCK::GetTextLineHeight()) * 0.5f);
+	FUCK::SetCursorScreenPos(ImVec2(row.x, row.y + titleY));
+	FUCK::PushStyleColor(ImGuiCol_Text, FUCK::GetThemeColor(FUCK::ThemeColor::kHeaderText));
+	FUCK::TextUnformatted("$RACE_PresetsTitle"_T);
+	FUCK::PopStyleColor();
+	FUCK::PopFont();
+	if (hasPairedHead) {
+		const char* label = "$RACE_PresetPairHead"_T;
+		const float width = _pairHeadWidth > 0.0f ? _pairHeadWidth :
+			FUCK::CalcTextSize(label).x + 8.0f * widgetScale + FUCK::GetFrameHeight();
+		const float left = FUCK::GetItemRectMax().x + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+		FUCK::SameLine();
+		FUCK::SetCursorScreenPos(ImVec2(std::max(left, right - width), row.y));
+		if (FUCK::Checkbox(label, &Prefs().pairPresetHead, false, true))
+			RaceSettings::GetSingleton()->Save();
+		// FUCK's measured row includes padding past the checkbox.
+		_pairHeadWidth = FUCK::GetItemRectSize().x - 16.0f * widgetScale;
+		if (FUCK::IsItemHovered())
+			FUCK::SetTooltip("$RACE_PresetPairHeadTip"_T);
+	}
+	FUCK::EndGroup();
+	FUCK::Separator();
+
 	const bool focusSearch = !IsSettling() && !RacePartPicker::GetSingleton()->IsOpen() &&
 	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
 	const bool focusCards = DrawSearchRow(focusSearch);
+	if (FUCK::IsWindowAppearing())
+		_focusCardsOnOpen = true;
+	if (focusSearch || _searchActive)
+		_focusCardsOnOpen = false;
 	FUCK::BeginDisabled(focusSearch);
 
 	// The cards take what the footer leaves, as it measured last frame
 	if (_footerHeight <= 0.0f)
 		_footerHeight = line * 7.0f;
-	DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight), focusCards);
+	if (DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight), focusCards || _focusCardsOnOpen))
+		_focusCardsOnOpen = false;
 
 	const float top = FUCK::GetCursorScreenPos().y;
 	DrawFooter();
 	_footerHeight = FUCK::GetCursorScreenPos().y - top;
 	FUCK::EndDisabled();
+	FUCK::PopScale();
 }
 
 bool RacePresets::DrawSearchRow(bool a_focusSearch)
@@ -2040,10 +2277,10 @@ bool RacePresets::DrawSearchRow(bool a_focusSearch)
 	(void)FUCK::Checkbox("$RACE_PresetFavourites"_T, &_favouritesOnly, false, true);
 	FUCK::EndDisabled();
 	FUCK::SameLine();
-	const float filterX = std::max(FUCK::GetCursorScreenPos().x + spacing + 1.0f, right - filterW);
-	const float searchW = filterX - FUCK::GetCursorScreenPos().x - spacing;
-	bool searchActive = false;
-	const bool submitted = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
+	const float filterX      = std::max(FUCK::GetCursorScreenPos().x + spacing + 1.0f, right - filterW);
+	const float searchW      = filterX - FUCK::GetCursorScreenPos().x - spacing;
+	bool        searchActive = false;
+	const bool  submitted    = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
 		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, a_focusSearch);
 	_searchActive = !_hosted && searchActive;
 	FUCK::SameLine();
@@ -2121,7 +2358,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 				break;
 			if (entry.bodyRead || entry.read)
 				continue;
-			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex);
+			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods);
 			entry.bodyRead = true;
 		}
 	}
@@ -2137,15 +2374,15 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 	_hostPicked.reset();
 	_hostLoads = false;
 	DrawCards(std::max(line * 3.0f, FUCK::GetContentRegionAvail().y - _footerHeight), focusCards);
+	const float top = FUCK::GetCursorScreenPos().y;
+	DrawFooter();
+	_footerHeight = FUCK::GetCursorScreenPos().y - top;
 	if (_hostPicked) {
 		if (a_select)
 			a_select(_hostPicked->c_str());
 		if (_hostLoads && a_load)
 			a_load(_hostPicked->c_str());
 	}
-	const float top = FUCK::GetCursorScreenPos().y;
-	DrawFooter();
-	_footerHeight = FUCK::GetCursorScreenPos().y - top;
 	FUCK::EndDisabled();
 	FUCK::EndChild();
 	FUCK::PopID();
@@ -2266,7 +2503,7 @@ void RacePresets::DrawFilter(float a_top)
 	FUCK::PopScale();
 }
 
-void RacePresets::DrawCards(float a_height, bool a_focus)
+bool RacePresets::DrawCards(float a_height, bool a_focus)
 {
 	std::scoped_lock lock(_lock);
 
@@ -2274,7 +2511,7 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 		FUCK::BeginChild("##RACE_PresetCards", ImVec2(0.0f, a_height));
 		FUCK::TextDisabledWrapped("$RACE_PresetNone"_T);
 		FUCK::EndChild();
-		return;
+		return false;
 	}
 
 	// The cards that pass the filters, by folder
@@ -2296,14 +2533,15 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 		FUCK::SetNavCursorVisible(true);
 	}
 	// The Enter that submits the search focuses the cards. A later Enter or E loads a card
-	const bool keyboardAccept = !a_focus && FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
+	const bool keyboardAccept = !a_focus && (_hosted || !IsSettling()) && FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
 		FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !FUCK::IsAnyItemActive() &&
 		!FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup) &&
 		!FUCK::IsModifierPressed(FUCK::Modifier::kCtrl) && !FUCK::IsModifierPressed(FUCK::Modifier::kAlt) &&
 		(FUCK::IsKeyPressed(ImGuiKey_E, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) || FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false));
-	const Entry* acceptCard = nullptr;
-	bool         focusCard  = a_focus;
-	bool         openMenu   = false;
+	const Entry* acceptCard  = nullptr;
+	const Entry* focusedCard = nullptr;
+	bool         focusCard   = a_focus;
+	bool         openMenu    = false;
 	if (folders.empty())
 		FUCK::TextDisabledWrapped("$RACE_PresetNoMatch"_T);
 
@@ -2345,6 +2583,8 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 	}
 	for (auto& [folder, cards] : folders) {
 		const std::string header = (folder.empty() ? std::string("$RACE_PresetTopFolder"_T) : folder) + "###" + folder;
+		if (focusCard && &cards == &folders.front().second)
+			FUCK::SetNextItemOpen(true);
 		if (!FUCK::StickyHeader(header.c_str(), nullptr, static_cast<int>(cards.size()), ImGuiTreeNodeFlags_DefaultOpen))
 			continue;
 
@@ -2374,11 +2614,14 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 			desc.favourite      = _favourites.contains(Lower(entry.rel));
 			desc.tooltipPicture = std::round(kPortraitShown * FUCK::GetResolutionScale());  // shown large over its tooltip
 
-			const auto r = FUCK::Card(desc);
+			const auto r       = FUCK::Card(desc);
 			const bool focused = FUCK::IsItemFocused();
 			if (focusCard) {
 				FUCK::SetKeyboardFocusHere(-1);
-				focusCard = false;
+				focusCard   = false;
+				focusedCard = &entry;
+			} else if (focused) {
+				focusedCard = &entry;
 			}
 			if (keyboardAccept && (focused || (!acceptCard && entry.rel == _selected)))
 				acceptCard = &entry;
@@ -2435,26 +2678,36 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 				}
 				if (entry.read) {
 					tip += std::format("\n{} {}, {} {}, {} {}", entry.mods.size(), "$RACE_PresetPlugins"_T, entry.headParts, "$RACE_PresetParts"_T, entry.sliders, "$RACE_PresetSliders"_T);
-					if (!entry.missingMods.empty()) {
-						tip += "\n";
-						tip += "$RACE_PresetMissing"_T;
-						for (const auto& mod : entry.missingMods)
-							tip += "\n  " + mod;
-					}
 				}
-				FUCK::SetTooltip(tip.c_str());
+				if (entry.pairedHead.empty() && entry.missingMods.empty()) {
+					FUCK::SetTooltip(tip.c_str());
+				} else if (FUCK::BeginTooltip()) {
+					FUCK::TextUnformatted(tip.c_str());
+					if (!entry.pairedHead.empty())
+						FUCK::TextColored(kPairedHeadColour, "%s %s", "$RACE_PresetPairedHead"_T, fs::path(entry.pairedHead).filename().string().c_str());
+					if (!entry.missingMods.empty()) {
+						FUCK::TextColored(kNoteBad, "%s", "$RACE_PresetMissingPlugins"_T);
+						for (const auto& mod : entry.missingMods)
+							FUCK::TextColored(kNoteBad, "%s", mod.c_str());
+					}
+					FUCK::EndTooltip();
+				}
 			}
 		});
 	}
+	if (focusCard && !folders.empty())
+		FUCK::SetScrollY(0.0f);
 	if (acceptCard && !acceptCard->damaged) {
-		_selected = acceptCard->rel;
-		if (_hosted) {
-			_hostPicked = fs::path(acceptCard->rel).replace_extension().string();
-			_hostLoads  = true;
-		} else {
-			_loadAsk = acceptCard->rel;
-		}
+		ApplyCard(*acceptCard);
+	} else if (focusedCard && focusedCard->rel != _focusedCard && !openMenu && !_hostPicked &&
+		!FUCK::IsMouseDown(ImGuiMouseButton_Left) && !FUCK::IsMouseDown(ImGuiMouseButton_Right) &&
+		!FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup)) {
+		_selected    = focusedCard->rel;
+		_lastClickAt = -1.0;
+		if (_hosted)
+			_hostPicked = fs::path(focusedCard->rel).replace_extension().string();
 	}
+	_focusedCard = focusedCard ? focusedCard->rel : std::string{};
 
 	// The card menu handles rename, duplicate and Recycle Bin actions
 	if (openMenu)
@@ -2480,6 +2733,18 @@ void RacePresets::DrawCards(float a_height, bool a_focus)
 
 	FUCK::EndStickyList();
 	FUCK::EndChild();
+	return a_focus && !focusCard;
+}
+
+void RacePresets::ApplyCard(const Entry& a_entry)
+{
+	_selected = a_entry.rel;
+	if (_hosted) {
+		_hostPicked = fs::path(a_entry.rel).replace_extension().string();
+		_hostLoads  = true;
+	} else {
+		_loadAsk = a_entry.rel;
+	}
 }
 
 void RacePresets::DrawFooter()
@@ -2508,6 +2773,8 @@ void RacePresets::DrawFooter()
 	const auto Fit = [](std::string a_text, float a_room) {
 		if (FUCK::CalcTextSize(a_text.c_str()).x <= a_room)
 			return a_text;
+		if (FUCK::CalcTextSize("...").x > a_room)
+			return std::string{};
 		while (!a_text.empty() && FUCK::CalcTextSize((a_text + "...").c_str()).x > a_room) {
 			while (!a_text.empty() && (static_cast<unsigned char>(a_text.back()) & 0xC0) == 0x80)
 				a_text.pop_back();
@@ -2533,8 +2800,18 @@ void RacePresets::DrawFooter()
 			FUCK::SetTooltip("$RACE_PresetCardSize"_T);
 	}
 
-	// For a host, the picked preset's folder beside it, and where portraits come from while there are none. Saving, portraits and
-	// loading are RaceMenu's, or the host's
+	using Keyboard = RE::BSWin32KeyboardDevice::Key;
+	const bool padInput  = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
+	const auto drawApply = [&] {
+		const bool canApply = selected && !selected->damaged && Matches(*selected) && (_hosted || !IsSettling());
+		FUCK::BeginDisabled(!canApply);
+		if (FUCK::Hotkey("$RACE_PresetApply"_T, padInput ? RACE::Keys::kGP_A : static_cast<std::uint32_t>(Keyboard::kE),
+			-1, -1, false, false) && canApply)
+			ApplyCard(*selected);
+		FUCK::EndDisabled();
+	};
+
+	// In the hosted panel, the folder is beside the card size and Apply delegates to the host.
 	if (_hosted) {
 		FUCK::SameLine();
 		FUCK::AlignTextToFramePadding();
@@ -2550,6 +2827,7 @@ void RacePresets::DrawFooter()
 		} else {
 			FUCK::TextUnformatted(" ");
 		}
+		drawApply();
 		if (std::ranges::none_of(_entries, &Entry::hasPortrait))
 			FUCK::TextDisabledWrapped("$RACE_PresetPortraitsInRaceMenu"_T);
 		return;
@@ -2597,67 +2875,98 @@ void RacePresets::DrawFooter()
 			_saveAsk = _saveName;
 		}
 	}
+	const float saveRight = FUCK::GetItemRectMax().x;
 	FUCK::EndDisabled();
 
-	// Portrait progress takes the preset status row while the queue is running
+	// Line the box up with Save. Measure the labelled row as FUCK draws it, minus the padding past the box.
+	const char* matchLabel  = "$RACE_PresetMatchBody"_T;
+	const float widgetScale = FUCK::GetTextLineHeight() / 30.0f;
+	const float matchWidth  = _matchRaceSexWidth > 0.0f ? _matchRaceSexWidth :
+		FUCK::CalcTextSize(matchLabel).x + 8.0f * widgetScale + FUCK::GetFrameHeight();
+	const float matchX      = std::max(lineX, saveRight - matchWidth);
+	const float statusW     = std::max(0.0f, (_raceSexSafe ? matchX - lineX : lineW) - spacing);
 	FUCK::AlignTextToFramePadding();
 	if (making) {
 		const auto done = _portraits.total - _portraits.queue.size();
 		const auto text = std::format("{} {} / {}", "$RACE_PortraitsMaking"_T, done, _portraits.total);
-		FUCK::TextDisabled("%s", Fit(text, lineW).c_str());
+		FUCK::TextDisabled("%s", Fit(text, statusW).c_str());
 	} else if (selected) {
-		const std::string name = Fit(selected->name, std::floor(lineW * 0.55f));
+		const std::string name = Fit(selected->name, std::floor(statusW * 0.55f));
 		FUCK::TextUnformatted(name.c_str());
 		FUCK::SameLine();
-		const float room = std::max(0.0f, lineW - FUCK::CalcTextSize(name.c_str()).x - spacing);
+		const float room = std::max(0.0f, statusW - FUCK::CalcTextSize(name.c_str()).x - spacing);
 		if (selected->damaged)
-			FUCK::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.0f), "%s", Fit("$RACE_PresetDamagedShort"_T, room).c_str());
+			FUCK::TextColored(kNoteBad, "%s", Fit("$RACE_PresetDamagedShort"_T, room).c_str());
 		else if (!selected->missingMods.empty())
-			FUCK::TextColored(ImVec4(0.95f, 0.55f, 0.15f, 1.0f), "%s %zu", "$RACE_PresetMissingCount"_T, selected->missingMods.size());
+			FUCK::TextColored(kNoteBad, "%s", Fit(std::format("{} {}", "$RACE_PresetMissingCount"_T, selected->missingMods.size()), room).c_str());
 		else if (!selected->folder.empty())
 			FUCK::TextDisabled("%s", Fit(selected->folder, room).c_str());
 		else
 			FUCK::TextDisabled("%s", Fit("$RACE_PresetTopFolder"_T, room).c_str());
 	} else {
-		FUCK::TextUnformatted(" ");  // kept, so the rows beneath don't move as a card's chosen
+		FUCK::TextUnformatted(" ");
 	}
-
-	// Stop or remake portraits on the button row
-	const char* stopLabel   = "$RACE_PortraitsStop"_T;
-	const char* remakeLabel = "$RACE_PortraitsRemake"_T;
-	bool        onLine      = false;  // something's on the row, so what follows goes beside it
-	if (making) {
-		if (FUCK::Button(stopLabel))
-			_stopAsk = true;
-		onLine = true;
-	} else if (!_entries.empty()) {
-		// All of them again, e.g. after installing mods that change how characters look
-		if (FUCK::Button(remakeLabel))
-			_remakeAsk = true;
-		onLine = true;
-	}
-
-	// Switching to the preset's race and sex first, beside them, as RaceMenu loads a preset onto whoever's in front of it. Only where
-	// that's safe, else the setting's kept for when it is, and loads leave race and sex alone
 	if (_raceSexSafe) {
-		if (onLine)
-			FUCK::SameLine();
-		if (FUCK::Checkbox("$RACE_PresetMatchBody"_T, &prefs.matchRaceSex, false, true))
+		FUCK::SameLine();
+		FUCK::SetCursorScreenPos(ImVec2(matchX, FUCK::GetCursorScreenPos().y));
+		if (FUCK::Checkbox(matchLabel, &prefs.matchRaceSex, false, true))
 			RaceSettings::GetSingleton()->Save();
+		_matchRaceSexWidth = FUCK::GetItemRectSize().x - 16.0f * widgetScale;
 		if (FUCK::IsItemHovered())
 			FUCK::SetTooltip("$RACE_PresetMatchBodyTip"_T);
-		onLine = true;
 	}
 
-	// Load at the right edge, or on a line of its own when the row's full
-	const char* loadLabel = "$RACE_PresetLoad"_T;
-	const float loadW     = buttonW(loadLabel);
-	if (onLine && FUCK::GetItemRectMax().x + spacing + loadW <= lineX + lineW)
+	const bool shortcuts  = !typing && !entered && !IsSettling() && RaceWidget::CanFocusSearch();
+	const auto drawAction = [&](const char* label, Keyboard key, std::uint32_t pad, ImGuiKey keyEvent, ImGuiKey padEvent) {
+		const bool clicked = FUCK::Hotkey(label, padInput ? pad : static_cast<std::uint32_t>(key), -1, -1, false, false);
+		return clicked || (shortcuts && FUCK::IsKeyPressed(padInput ? padEvent : keyEvent, false));
+	};
+	// The hotkey adds a row gap of its own at the start of a line. Keep the same gap as the row above.
+	FUCK::Dummy(ImVec2(0.0f, 0.0f));
+	FUCK::SameLine(0.0f, 0.0f);
+	drawApply();
+
+	FUCK::SameLine();
+	if (drawAction("$RACE_PartsRandom"_T, Keyboard::kF3, RACE::Keys::kGP_L3, ImGuiKey_F3, ImGuiKey_GamepadL3)) {
+		std::vector<const Entry*> choices;
+		for (const auto& entry : _entries) {
+			if (entry.bodyRead && !entry.damaged && entry.missingMods.empty() && entry.rel != _selected && Matches(entry))
+				choices.push_back(&entry);
+		}
+		if (!choices.empty()) {
+			static std::mt19937 rng{ std::random_device{}() };
+			_selected    = choices[std::uniform_int_distribution<std::size_t>(0, choices.size() - 1)(rng)]->rel;
+			_loadAsk     = _selected;
+			_lastClickAt = -1.0;
+		}
+	}
+
+	const char* importLabel = "$RACE_PresetImportHead"_T;
+	const float importW     = FUCK::CalcTextSize(importLabel).x + FUCK::Scale(56.0f);
+	if (FUCK::GetItemRectMax().x + spacing + importW <= lineX + lineW)
 		FUCK::SameLine();
-	FUCK::SetCursorScreenPos(ImVec2(lineX + lineW - loadW, FUCK::GetCursorScreenPos().y));
-	FUCK::BeginDisabled(!selected || selected->damaged);
-	if (FUCK::Button(loadLabel) && selected && !selected->damaged)
-		_loadAsk = selected->rel;
+	if (drawAction(importLabel, Keyboard::kF9, RACE::Keys::kGP_X, ImGuiKey_F9, ImGuiKey_GamepadFaceLeft))
+		_importHeadAsk = true;
+
+	// Keep the same space for Remake and Stop, so neither label can move the other actions.
+	const char* remake     = "$RACE_PortraitsRemake"_T;
+	const char* stop       = "$RACE_PortraitsStop"_T;
+	const float portraitsW = std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x) + FUCK::Scale(56.0f);
+	const float portraitsX = std::max(lineX, lineX + lineW - portraitsW);
+	if (FUCK::GetItemRectMax().x + spacing <= portraitsX)
+		FUCK::SameLine();
+	else {
+		FUCK::Dummy(ImVec2(0.0f, 0.0f));
+		FUCK::SameLine(0.0f, 0.0f);
+	}
+	FUCK::SetCursorScreenPos(ImVec2(portraitsX, FUCK::GetCursorScreenPos().y));
+	FUCK::BeginDisabled(_entries.empty());
+	if (drawAction(making ? stop : remake, Keyboard::kR, RACE::Keys::kGP_R3, ImGuiKey_R, ImGuiKey_GamepadR3) && !_entries.empty()) {
+		if (making)
+			_stopAsk = true;
+		else
+			_remakeAsk = true;
+	}
 	FUCK::EndDisabled();
 }
 
