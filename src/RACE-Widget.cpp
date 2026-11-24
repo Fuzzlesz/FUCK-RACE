@@ -885,14 +885,30 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 	}
 }
 
-bool RaceWidget::SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip, ImGuiInputTextFlags a_flags, bool* a_active)
+bool RaceWidget::CanFocusSearch()
+{
+	return !FUCK::IsMenuOpen() && !FUCK::IsAnyItemActive() &&
+	       !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup) &&
+	       !FUCK::IsModifierPressed(FUCK::Modifier::kCtrl) && !FUCK::IsModifierPressed(FUCK::Modifier::kAlt) &&
+	       !FUCK::IsModifierPressed(FUCK::Modifier::kShift);
+}
+
+bool RaceWidget::SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip,
+	ImGuiInputTextFlags a_flags, bool* a_active, bool a_focus)
 {
 	// One group, so what follows on its line goes beside the field rather than beside the glass
 	FUCK::BeginGroup();
 	FUCK::SetNextItemWidth(a_width);
-	const bool changed = FUCK::InputText(a_id, a_text, a_flags);
+	// EnterReturnsTrue reports submission, but the buffer receives edits each frame.
+	char buffer[2048];
+	strncpy_s(buffer, sizeof(buffer), a_text->c_str(), _TRUNCATE);
+	const bool submitted = FUCK::InputText(a_id, buffer, sizeof(buffer), a_flags);
+	if (*a_text != buffer)
+		*a_text = buffer;
 	if (a_active)
 		*a_active = FUCK::IsItemActive();
+	if (a_focus)
+		FUCK::SetKeyboardFocusHere(-1);
 	if (a_tip && FUCK::IsItemHovered() && a_text->empty())
 		FUCK::SetTooltip(a_tip);
 
@@ -905,7 +921,7 @@ bool RaceWidget::SearchBox(const char* a_id, std::string* a_text, float a_width,
 	FUCK::SetCursorScreenPos(ImVec2(max.x - pad.x - icon.x, std::round(min.y + (max.y - min.y - icon.y) * 0.5f)));
 	FUCK::TextDisabled("%s", ICON_FA_MAGNIFYING_GLASS);
 	FUCK::EndGroup();
-	return changed;
+	return submitted;
 }
 
 void RaceWidget::KeepGamepadFocus()

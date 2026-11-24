@@ -52,10 +52,12 @@ public:
 	// once RB is let go, so the pad drives it without RB held
 	static void KeepGamepadFocus();
 
+	static bool CanFocusSearch();
+
 	// A search field with its magnifying glass inside at the end, as the Presets panel and the part picker have it. Its tip shows while
 	// it's hovered and empty
 	static bool SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip,
-		ImGuiInputTextFlags a_flags = 0, bool* a_active = nullptr);
+		ImGuiInputTextFlags a_flags = 0, bool* a_active = nullptr, bool a_focus = false);
 
 	int  GetCurrentMode() const { return _currentMode.load(); }
 	bool IsOnSculptTab() const { return GetCurrentMode() == 3; }

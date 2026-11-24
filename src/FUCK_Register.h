@@ -341,8 +341,11 @@ public:
 
 		// The game keeps the mouse off the window, so the camera can still be turned beside it
 		ImVec2 mouse   = FUCK::GetMousePos();
-		bool   hovered = mouse.x <= _lastPos.x + _lastSize.x;
-		if (!hovered && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
+		const bool   hovered = mouse.x <= _lastPos.x + _lastSize.x;
+		// Give ImGui Space even when the mouse is off the panel, so it can focus the search.
+		const bool focusSearch = FUCK::IsInputDown(static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kSpacebar)) &&
+		                         RaceWidget::CanFocusSearch();
+		if (!hovered && !focusSearch && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
 			flags = flags | FUCK::WindowFlags::kPassInputToGame;
 
 		return flags;

@@ -2011,7 +2011,10 @@ void RacePresets::DrawWindow()
 	}
 
 	FUCK::Header("$RACE_PresetsTitle"_T);
-	const bool focusCards = DrawSearchRow();
+	const bool focusSearch = !IsSettling() && !RacePartPicker::GetSingleton()->IsOpen() &&
+	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	const bool focusCards = DrawSearchRow(focusSearch);
+	FUCK::BeginDisabled(focusSearch);
 
 	// The cards take what the footer leaves, as it measured last frame
 	if (_footerHeight <= 0.0f)
@@ -2021,9 +2024,10 @@ void RacePresets::DrawWindow()
 	const float top = FUCK::GetCursorScreenPos().y;
 	DrawFooter();
 	_footerHeight = FUCK::GetCursorScreenPos().y - top;
+	FUCK::EndDisabled();
 }
 
-bool RacePresets::DrawSearchRow()
+bool RacePresets::DrawSearchRow(bool a_focusSearch)
 {
 	std::scoped_lock lock(_lock);
 
@@ -2032,16 +2036,19 @@ bool RacePresets::DrawSearchRow()
 	const float right     = FUCK::GetCursorScreenPos().x + FUCK::GetContentRegionAvail().x;
 	const float estimate  = FUCK::CalcTextSize(ICON_FA_FILTER).x + FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x * 2.0f;
 	const float filterW   = _filterButtonWidth > 0.0f ? _filterButtonWidth : estimate;
+	FUCK::BeginDisabled(a_focusSearch);
 	(void)FUCK::Checkbox("$RACE_PresetFavourites"_T, &_favouritesOnly, false, true);
+	FUCK::EndDisabled();
 	FUCK::SameLine();
 	const float filterX = std::max(FUCK::GetCursorScreenPos().x + spacing + 1.0f, right - filterW);
 	const float searchW = filterX - FUCK::GetCursorScreenPos().x - spacing;
 	bool searchActive = false;
 	const bool submitted = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
-		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive);
+		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, a_focusSearch);
 	_searchActive = !_hosted && searchActive;
 	FUCK::SameLine();
 	FUCK::SetCursorScreenPos(ImVec2(filterX, FUCK::GetCursorScreenPos().y));
+	FUCK::BeginDisabled(a_focusSearch);
 	const bool filtering = _filterSex >= 0 || !_filterRaces.empty();
 	if (FUCK::Button(ICON_FA_FILTER, filtering))
 		FUCK::OpenPopup("##RACE_PresetFilter");
@@ -2060,6 +2067,7 @@ bool RacePresets::DrawSearchRow()
 		FUCK::EndDisabled();
 		FUCK::EndPopup();
 	}
+	FUCK::EndDisabled();
 	DrawFilter(filterMin.y);
 	return submitted;
 }
@@ -2120,7 +2128,10 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 
 	FUCK::PushID("##RACE_PresetsHosted");
 	FUCK::BeginChild("##RACE_PresetsHostedBox", ImVec2(0.0f, a_height), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-	const bool focusCards = DrawSearchRow();
+	const bool focusSearch = FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
+	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	const bool focusCards = DrawSearchRow(focusSearch);
+	FUCK::BeginDisabled(focusSearch);
 	if (_footerHeight <= 0.0f)
 		_footerHeight = line * 3.0f;
 	_hostPicked.reset();
@@ -2135,6 +2146,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 	const float top = FUCK::GetCursorScreenPos().y;
 	DrawFooter();
 	_footerHeight = FUCK::GetCursorScreenPos().y - top;
+	FUCK::EndDisabled();
 	FUCK::EndChild();
 	FUCK::PopID();
 

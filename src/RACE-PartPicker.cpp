@@ -384,7 +384,7 @@ namespace
 	}
 	FUCK::ManagedHotkey& RandomKey()
 	{
-		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kSpacebar), RACE::Keys::kGP_L3 };
+		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kF3), RACE::Keys::kGP_L3 };
 		return key;
 	}
 
@@ -409,8 +409,7 @@ namespace
 
 	std::string PartsIniPath() { return FUCK::PluginSettings().GetConfigDirectory() + "\\parts.ini"; }
 
-	// Letters and numbers typed while nothing has the keyboard, for the search. E is Accept's while the search is empty, and a space
-	// is Random's until there's something to put it after
+	// Letters and numbers typed while nothing has the keyboard. E accepts while the search is empty.
 	void TypeIntoSearch(std::string& a_search)
 	{
 		if (FUCK::IsAnyItemActive() || FUCK::IsKeyDown(ImGuiKey_LeftCtrl) || FUCK::IsKeyDown(ImGuiKey_RightCtrl) || FUCK::IsKeyDown(ImGuiKey_LeftAlt) ||
@@ -424,8 +423,6 @@ namespace
 			if (FUCK::IsKeyPressed(static_cast<ImGuiKey>(key)))
 				a_search.push_back(static_cast<char>('0' + (key - ImGuiKey_0)));
 		}
-		if (!a_search.empty() && FUCK::IsKeyPressed(ImGuiKey_Space))
-			a_search.push_back(' ');
 		if (!a_search.empty() && FUCK::IsKeyPressed(ImGuiKey_Backspace))
 			a_search.pop_back();
 	}
@@ -887,7 +884,8 @@ void RacePartPicker::Draw()
 	const float spacing = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
 	const bool  settled = FUCK::GetTime() - _openedAt >= kSettle;
 
-	if (settled)
+	const bool focusSearch = settled && RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	if (settled && !focusSearch)
 		TypeIntoSearch(_search);
 
 	const bool        anyOn    = std::ranges::any_of(_plugins, &PluginFilter::on);
@@ -923,10 +921,11 @@ void RacePartPicker::Draw()
 		const char* searchId = tabLeavesSearch ? "##RACE_PartSearchLeave" : "##RACE_PartSearch";
 		bool searchActive = false;
 		searchSubmitted = RaceWidget::SearchBox(searchId, &_search, FUCK::GetContentRegionAvail().x, "$RACE_PartsSearchTip"_T,
-			ImGuiInputTextFlags_EnterReturnsTrue, &searchActive);
+			ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, focusSearch);
 		_searchActive = searchActive;
 		const std::string needle = Lower(_search);
 
+		FUCK::BeginDisabled(focusSearch);
 		// The parts by plugin, each under a header that folds, as FUCK's sidebar has its groups, in a list whose headers stay put
 		FUCK::BeginStickyList("##RACE_PartList", ImVec2(0.0f, 0.0f));
 		if (searchSubmitted) {
@@ -1003,7 +1002,7 @@ void RacePartPicker::Draw()
 						FUCK::SetTooltip(tip.c_str());
 				}
 				// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
-				if (chosen && _scrollToSelected) {
+				if (chosen && _scrollToSelected && !focusSearch && !_searchActive) {
 					FUCK::SetScrollHereY(0.5f);
 					FUCK::SetItemDefaultFocus();
 					FUCK::SetKeyboardFocusHere(-1);
@@ -1036,7 +1035,7 @@ void RacePartPicker::Draw()
 		// Preview where keyboard or pad focus lands, a frame after the press. A click on the row already selects it.
 		// Leave the selection alone when a click on the star changes focus
 		const bool clicking = FUCK::IsMouseDown(ImGuiMouseButton_Left) || FUCK::IsMouseDown(ImGuiMouseButton_Right);
-		if (settled && !clicking && focused && focused != _navFocus && *focused != _selected) {
+		if (settled && !focusSearch && !clicking && focused && focused != _navFocus && *focused != _selected) {
 			_selected   = *focused;
 			_previewAsk = *focused;
 		}
@@ -1057,9 +1056,11 @@ void RacePartPicker::Draw()
 			FUCK::TextDisabled("%s", "$RACE_PartsNoMatch"_T);
 		FUCK::PopScale();
 		FUCK::EndStickyList();
+		FUCK::EndDisabled();
 	}
 	FUCK::EndChild();
 
+	FUCK::BeginDisabled(focusSearch);
 	FUCK::SameLine();
 
 	FUCK::BeginChild("##RACE_PartRight", ImVec2(rightW, columnH), false);
@@ -1131,7 +1132,7 @@ void RacePartPicker::Draw()
 
 	if (settled) {
 		// Enter and Esc can end an edit in InputText. Leave that press with the field
-		const bool editing = searchSubmitted || activeBeforeSearch || FUCK::IsAnyItemActive();
+		const bool editing = focusSearch || searchSubmitted || activeBeforeSearch || FUCK::IsAnyItemActive();
 		if (!editing && ((FUCK::IsKeyPressed(ImGuiKey_E, false) && _search.empty()) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) ||
 						   FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
 			_acceptAsk = _selected;
@@ -1146,7 +1147,7 @@ void RacePartPicker::Draw()
 		if ((tabPressed && !tabLeavesSearch) || FUCK::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
 			_cancelAsk = true;
 
-		if (!editing && ((FUCK::IsKeyPressed(ImGuiKey_Space, false) && _search.empty()) || FUCK::IsKeyPressed(ImGuiKey_GamepadL3, false)))
+		if (!editing && (FUCK::IsKeyPressed(ImGuiKey_F3, false) || FUCK::IsKeyPressed(ImGuiKey_GamepadL3, false)))
 			_randomAsk = true;
 
 		// The part it opened on while Compare's held, then back to the one chosen
@@ -1157,6 +1158,7 @@ void RacePartPicker::Draw()
 		}
 	}
 
+	FUCK::EndDisabled();
 	FUCK::PopItemFlag();
 }
 
