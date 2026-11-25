@@ -81,6 +81,95 @@ namespace
 		return {};
 	}
 
+	constexpr REL::RelocationID kNiStreamCtor{ 68971, 70324 };
+	constexpr REL::RelocationID kBSStreamDtor{ 13007, 13169 };
+
+	struct SculptStreamFunctions
+	{
+		RE::NiStream* (*construct)(RE::NiStream*) = nullptr;
+		void (*destroy)(RE::NiStream*)            = nullptr;
+	};
+
+	SculptStreamFunctions FindSculptStreamFunctions()
+	{
+		if (REL::Module::IsVR())
+			return {};
+
+		// Check for the exact IDs before calling through them.
+#if __has_include("REL/Offset2ID.h")
+		const REL::Offset2ID ids;
+#else
+		const REL::IDDatabase::Offset2ID ids;
+#endif
+		const auto find = [&](std::uint64_t a_id) {
+			return std::ranges::find_if(ids, [=](const auto& a_entry) { return a_entry.id == a_id; });
+		};
+		const auto ctor = find(kNiStreamCtor.id());
+		const auto dtor = find(kBSStreamDtor.id());
+		if (ctor == ids.end() || dtor == ids.end())
+			return {};
+
+		const auto base = REL::Module::get().base();
+		return {
+			reinterpret_cast<decltype(SculptStreamFunctions::construct)>(base + ctor->offset),
+			reinterpret_cast<decltype(SculptStreamFunctions::destroy)>(base + dtor->offset)
+		};
+	}
+
+	__declspec(noinline) bool LoadSculptSEH(RE::NiStream* a_stream, RE::NiBinaryStream* a_file, bool* a_faulted)
+	{
+		__try {
+			return a_stream->Load1(a_file);
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			*a_faulted = true;
+			return false;
+		}
+	}
+
+	RE::NiPointer<RE::NiNode> LoadPairedHead(const char* a_path)
+	{
+		static const auto      streamFunctions = FindSculptStreamFunctions();
+		static std::atomic_bool faulted{ false };
+		if (!streamFunctions.construct || faulted.load(std::memory_order_relaxed)) {
+			logger::warn("Presets: can't load sculpt export {} on this session's NIF loader", a_path);
+			return {};
+		}
+
+		RE::BSResourceNiBinaryStream file(a_path);
+		if (!file.good()) {
+			logger::warn("Presets: couldn't open sculpt export {}", a_path);
+			return {};
+		}
+
+		auto  storage = std::make_unique<std::byte[]>(sizeof(RE::BSStream));
+		auto* stream  = reinterpret_cast<RE::NiStream*>(storage.get());
+		streamFunctions.construct(stream);
+		*reinterpret_cast<std::uintptr_t*>(stream) = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSStream[0] }.address();
+
+		RE::NiPointer<RE::NiNode> root;
+		bool parseFaulted = false;
+		if (LoadSculptSEH(stream, &file, &parseFaulted)) {
+			for (const auto& object : stream->topObjects) {
+				if (auto* node = object ? object->AsNode() : nullptr) {
+					root.reset(node);
+					break;
+				}
+			}
+		}
+		if (parseFaulted) {
+			// The parser didn't finish linking the stream. Its destructor can fault on the partial tree.
+			(void)storage.release();
+			faulted.store(true, std::memory_order_relaxed);
+		} else {
+			stream->iStr = nullptr;
+			stream->oStr = nullptr;
+			streamFunctions.destroy(stream);
+		}
+		if (!root)
+			logger::warn("Presets: couldn't read sculpt export {}", a_path);
+		return root;
+	}
+
 	constexpr int kPortraitSize  = 320;
 	constexpr int kPortraitShown = 256;  // its tooltip's width before the resolution scale, drawn finer than it's shown
 
@@ -855,7 +944,9 @@ void RacePresets::Scan()
 			entry.pairedHead  = PairedHeadPath(entry.rel);
 			entry.portrait    = PortraitPath(entry.rel);
 			entry.fileTime    = WriteTime(it->path());
-			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >= entry.fileTime;  // remade once edited
+			entry.headTime    = entry.pairedHead.empty() ? 0 : WriteTime(entry.pairedHead);
+			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >=
+			                    (entry.pairedHead.empty() ? entry.fileTime : std::max(entry.fileTime, entry.headTime));
 			found.push_back(std::move(entry));
 		}
 	}
@@ -880,9 +971,14 @@ void RacePresets::Scan()
 	// What's already loaded and read carries over, where the file hasn't changed
 	for (auto& entry : found) {
 		if (auto* old = Find(entry.rel); old && old->fileTime == entry.fileTime) {
-			entry.image          = std::move(old->image);
-			entry.imageAsked     = old->imageAsked;
-			entry.portraitFailed = old->portraitFailed;
+			const bool sameHead = old->pairedHead == entry.pairedHead && old->headTime == entry.headTime;
+			if (!sameHead) {
+				entry.hasPortrait = false;
+			} else if (entry.hasPortrait) {
+				entry.image      = std::move(old->image);
+				entry.imageAsked = old->imageAsked;
+			}
+			entry.portraitFailed = old->portraitFailed && sameHead;
 			entry.read           = old->read;
 			entry.bodyRead       = old->bodyRead;
 			entry.mods           = std::move(old->mods);
@@ -2159,6 +2255,16 @@ void RacePresets::StepCopy(Copy& a_copy)
 			request.frameFace     = true;  // one size, whatever hangs off the head
 			request.faceTint      = tint.layers.data();
 			request.faceTintCount = static_cast<std::uint32_t>(tint.layers.size());
+			RE::NiPointer<RE::NiNode> pairedHead;
+			FUCK::ModelRenderGeometrySource geometrySource;
+			if (!entry->pairedHead.empty()) {
+				// The resource stream starts under Data already.
+				pairedHead = LoadPairedHead(entry->pairedHead.c_str() + sizeof("Data\\") - 1);
+				if (pairedHead) {
+					geometrySource         = { pairedHead.get(), "BSFaceGenNiNodeSkinned", "NPC Head [Head]" };
+					request.geometrySource = &geometrySource;
+				}
+			}
 			request.userdata      = reinterpret_cast<void*>(static_cast<std::uintptr_t>(a_copy.drawn.load() >> 32));
 			request.callback      = [](const char*, bool a_ok, void* a_job) {
 				RacePresets::GetSingleton()->OnDrawn(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a_job)), a_ok);

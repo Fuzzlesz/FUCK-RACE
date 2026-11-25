@@ -40,6 +40,7 @@ private:
 		std::string  pairedHead;              // a matching exported NIF, from the game folder
 		std::string  portrait;                // where its portrait is, or would be
 		std::int64_t fileTime       = 0;      // when the preset last changed, so a portrait older than it is made again
+		std::int64_t headTime       = 0;      // the paired export's write time
 		bool         hasPortrait    = false;
 		bool         portraitFailed = false;
 		bool         damaged        = false;  // the file can't be read: empty, or not a preset
