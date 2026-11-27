@@ -37,6 +37,30 @@ namespace Hooks
 		static inline constexpr std::size_t            idx{ 0x02 };
 	};
 
+	// The Journal can briefly hide and reopen the cursor while it opens the save list over RaceMenu.
+	struct CursorMenu_ProcessMessage
+	{
+		static RE::UI_MESSAGE_RESULTS thunk(RE::CursorMenu* a_this, RE::UIMessage& a_message)
+		{
+			if (auto ui = RE::UI::GetSingleton();
+				a_message.type == RE::UI_MESSAGE_TYPE::kHide &&
+				FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
+				 ui &&
+				!ui->closingAllMenus &&
+				 ui->IsMenuOpen(RE::CursorMenu::MENU_NAME)  &&
+				 ui->IsMenuOpen(RE::JournalMenu::MENU_NAME) &&
+				 ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME) &&
+				!ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) &&
+				!ui->IsMenuOpen(RE::Console::MENU_NAME)) {
+				return RE::UI_MESSAGE_RESULTS::kIgnore;
+			}
+			return func(a_this, a_message);
+		}
+
+		static inline REL::Relocation<decltype(thunk)> func;
+		static inline constexpr std::size_t            idx{ 0x04 };
+	};
+
 	struct RaceSexMenu_AdvanceMovie
 	{
 		static void thunk(RE::RaceSexMenu* a_this, float a_interval, std::uint32_t a_currentTime)
@@ -60,7 +84,9 @@ namespace Hooks
 	{
 		stl::write_vfunc<SetFormEditorID>(RE::TESIdleForm::VTABLE[0]);
 		stl::write_vfunc<RaceSexMenu_AdvanceMovie>(RE::VTABLE_RaceSexMenu[0]);
-		if (!REL::Module::IsVR())
+		if (!REL::Module::IsVR()) {
 			stl::write_vfunc<RaceSexCamera_Update>(RE::VTABLE_RaceSexCamera[0]);
+			stl::write_vfunc<CursorMenu_ProcessMessage>(RE::CursorMenu::VTABLE[0]);
+		}
 	}
 }

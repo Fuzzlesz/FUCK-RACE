@@ -28,10 +28,10 @@ public:
 	void OnAdvanceMovie(RE::RaceSexMenu* a_menu);
 
 	bool IsUIHidden() const { return _uiHidden; }
-	bool IsVisible() const { return !_uiHidden && !_isMenuFaded; }
+	bool IsVisible() const { return !IsSystemMenuTakingInput() && !_uiHidden && !_isMenuFaded; }
 
 	// The reference images, which stay up over RaceMenu's part picker too, as a part's picked by looking at them
-	bool AreReferencesVisible() const { return !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
+	bool AreReferencesVisible() const { return !IsSystemMenuTakingInput() && !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
 
 	// Lock camera controls while the Done confirmation or name entry is up
 	bool IsCameraInputLocked() const { return _isConfirmingDone || _isNameEntry; }
@@ -40,6 +40,7 @@ public:
 	bool              IsRaceMenuOpen() const { return _isRaceMenuOpen; }
 	bool              IsFittingRoomOpen() const { return _isFittingRoomOpen; }
 	bool              IsJournalOpen() const { return _isJournalOpen; }
+	bool              IsSystemMenuTakingInput() const;
 	RE::GFxMovieView* GetCachedMenuMovie() const { return _cachedRaceMenuMovie; }
 
 	// Widget's starting top-right corner, before the user moves it in FUCK's editor

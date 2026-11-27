@@ -347,6 +347,16 @@ void RaceWidget::UpdateNameEntryLock(const RE::GFxValue& a_menuInstance)
 	}
 }
 
+bool RaceWidget::IsSystemMenuTakingInput() const
+{
+	if (_isJournalOpen)
+		return true;
+
+	// The Journal can leave the stack before RaceMenu closes during a load.
+	auto ui = RE::UI::GetSingleton();
+	return ui && (ui->closingAllMenus || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
+}
+
 bool RaceWidget::IsOpen() const
 {
 	bool isActive = IsActive();
@@ -376,7 +386,7 @@ bool RaceWidget::IsOpen() const
 
 	// Steps aside for Menu Studio's settings in the Fitting Room, where the two would overlap. Only hidden, so the session carries on
 	const bool stepAside = _isFittingRoomOpen && !_isRaceMenuOpen && MenuStudioCompat::IsSettingsOpen();
-	return isActive && !_isJournalOpen && !stepAside;
+	return isActive && !IsSystemMenuTakingInput() && !stepAside;
 }
 
 bool RaceWidget::IsOnRaceTab() const

@@ -183,7 +183,7 @@ void RaceCamera::Revert()
 {
 	// The camera's held where it is behind the system menu, as Update stops applying it, so it doesn't drop back to RaceMenu's view
 	auto widget = RaceWidget::GetSingleton();
-	if (!widget->IsRaceMenuOpen() || widget->IsJournalOpen())
+	if (!widget->IsRaceMenuOpen() || widget->IsSystemMenuTakingInput())
 		return;
 
 	BeginSessionIfNeeded();
@@ -482,7 +482,7 @@ void RaceCamera::RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root)
 {
 	const auto* widget = RaceWidget::GetSingleton();
 	if (!a_root || !_composedSliderView || !widget->IsRaceMenuOpen() || !widget->IsOnSlidersTab() ||
-		widget->IsJournalOpen() || widget->IsFittingRoomOpen() || !FUCK::IsCameraSessionActive(this))
+		widget->IsSystemMenuTakingInput() || widget->IsFittingRoomOpen() || !FUCK::IsCameraSessionActive(this))
 		return;
 
 	auto*       player = RE::PlayerCharacter::GetSingleton();
@@ -519,7 +519,7 @@ void RaceCamera::RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root)
 void RaceCamera::Update(float a_interval)
 {
 	auto widget = RaceWidget::GetSingleton();
-	if (!widget->IsRaceMenuOpen() || widget->IsJournalOpen() || widget->IsFittingRoomOpen()) {
+	if (!widget->IsRaceMenuOpen() || widget->IsSystemMenuTakingInput() || widget->IsFittingRoomOpen()) {
 		return;
 	}
 

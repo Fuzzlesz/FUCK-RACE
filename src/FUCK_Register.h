@@ -414,7 +414,7 @@ public:
 	bool IsOpen() const override
 	{
 		const auto* widget = RaceWidget::GetSingleton();
-		return !widget->IsJournalOpen() && widget->IsActive() && RacePartPicker::GetSingleton()->IsOpen();
+		return !widget->IsSystemMenuTakingInput() && widget->IsActive() && RacePartPicker::GetSingleton()->IsOpen();
 	}
 
 	// Closed by FUCK, it puts the part back as a cancel does
