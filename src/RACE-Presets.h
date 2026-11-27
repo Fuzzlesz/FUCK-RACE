@@ -1,5 +1,7 @@
 #pragma once
 
+#include <future>
+
 // RaceMenu's Presets tab as a FUCK window: cards with portraits, folders, search, and favourites, in place of RaceMenu's own panel
 class RacePresets : public REX::Singleton<RacePresets>
 {
@@ -124,6 +126,7 @@ private:
 		std::string rel;
 		Body        body;
 		Switch      change;
+		bool        applied = false;
 	};
 
 	// Khajiit, Argonian or the rest, for matching a host's cards to the player
@@ -145,8 +148,7 @@ private:
 	void ReadSome(RE::GFxMovieView* a_movie, int a_count);
 	SwitchResult StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch);
 	Body BodyOf(const std::string& a_rel);
-	bool LoadPreset(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_rel);
-	bool LoadFile(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_dataPath);
+	SwitchResult StepLoad(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PendingLoad& a_load);
 
 	bool SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name);
 

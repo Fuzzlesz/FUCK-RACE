@@ -325,6 +325,18 @@ namespace
 		return ec ? 0 : static_cast<std::int64_t>(time.time_since_epoch().count());
 	}
 
+	bool CharacterReady(RE::GFxValue& a_menuInstance, RE::PlayerCharacter* a_player)
+	{
+		if (!a_player || !a_player->Get3D() || !a_player->GetFaceNodeSkinned())
+			return false;
+
+		RE::GFxValue icon, visible, changing;
+		const bool shown = a_menuInstance.GetMember("loadingIcon", &icon) && (icon.IsObject() || icon.IsDisplayObject()) &&
+		                   icon.GetMember("_visible", &visible) && visible.IsBool() && visible.GetBool();
+		const bool changingRace = a_menuInstance.GetMember("bRaceChanging", &changing) && changing.IsBool() && changing.GetBool();
+		return !shown && !changingRace;
+	}
+
 	bool GetCharGen(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
 	{
 		return a_movie && a_movie->GetVariable(&a_out, "_global.skse.plugins.CharGen") && a_out.IsObject();
@@ -865,18 +877,19 @@ RacePresets::Body RacePresets::BodyOf(const std::string& a_rel)
 RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch)
 {
 	// Give each switch at least 250 ms. Wait for the requested race and sex, a skinned head, and RaceMenu's loading flags to clear.
-	// After 6 s, a settled character can still take the preset. Leave a rebuild in progress alone. LoadFile reloads the sliders itself
+	// After 6 s, a settled character can still take the preset. Leave a rebuild in progress alone. StepLoad reloads the sliders itself
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	auto* base   = player ? player->GetActorBase() : nullptr;
+	const bool busy = !CharacterReady(a_menuInstance, player);
+	if (busy && !a_switch.waiting) {
+		// A manual slider change can already be rebuilding the head when the preset is chosen.
+		a_switch.waiting = true;
+		a_switch.since   = std::chrono::steady_clock::now();
+	}
 	if (a_switch.waiting) {
-		auto*        player = RE::PlayerCharacter::GetSingleton();
-		auto*        npc    = player ? player->GetActorBase() : nullptr;
-		RE::GFxValue icon, visible, changing;
-		const bool   shown        = a_menuInstance.GetMember("loadingIcon", &icon) && icon.GetMember("_visible", &visible) && visible.IsBool() && visible.GetBool();
-		const bool   raceChanging = a_menuInstance.GetMember("bRaceChanging", &changing) && changing.IsBool() && changing.GetBool();
-		const bool   sexDone      = a_body.sex < 0 || (npc && npc->IsFemale() == (a_body.sex == 1));
-		const bool   raceDone     = !a_switch.raceTried || a_body.races.empty() || (player && std::ranges::find(a_body.races, player->GetRace()) != a_body.races.end());
-		const bool   headDone     = player && player->Get3D() && player->GetFaceNodeSkinned();
-		const bool   busy         = shown || raceChanging || !headDone;
-		const double waited       = Since(a_switch.since);
+		const bool sexDone  = !a_switch.sexTried || a_body.sex < 0 || (base && base->IsFemale() == (a_body.sex == 1));
+		const bool raceDone = !a_switch.raceTried || a_body.races.empty() || (player && std::ranges::find(a_body.races, player->GetRace()) != a_body.races.end());
+		const double waited = Since(a_switch.since);
 		if (waited < kSwitchMin || ((busy || !sexDone || !raceDone) && waited < kSwitchMax))
 			return SwitchResult::kWaiting;
 		if (busy)
@@ -886,8 +899,6 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 		a_switch.waiting = false;
 	}
 
-	auto* player = RE::PlayerCharacter::GetSingleton();
-	auto* base   = player ? player->GetActorBase() : nullptr;
 	if (!base)
 		return SwitchResult::kFailed;
 
@@ -1401,6 +1412,19 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 	if (!open) {
 		_searchActive = false;
+		// Leaving the tab cancels an unstarted load. Finish an already applied preset on this movie
+		// so a tab change can't lose its slider and tint updates. Closing RaceMenu clears the request.
+		if (_pendingLoad && _pendingLoad->applied) {
+			{
+				std::scoped_lock lock(_lock);
+				_loadAsk.reset();
+			}
+			const auto result = StepLoad(a_movie, a_menuInstance, *_pendingLoad);
+			if (result == SwitchResult::kWaiting)
+				return;
+			if (result == SwitchResult::kFailed)
+				logger::warn("Presets: couldn't finish loading {}", _pendingLoad->rel);
+		}
 		if (_pendingLoad || _framingHeldUntil >= 0.0)
 			RaceCamera::GetSingleton()->HoldFraming(false);
 		_pendingLoad.reset();
@@ -1417,6 +1441,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	bool                                               remake = false, importHead = false;
 	{
 		std::scoped_lock lock(_lock);
+		if (!_pendingLoad || !_pendingLoad->applied)
 		load       = std::exchange(_loadAsk, std::nullopt);
 		save       = std::exchange(_saveAsk, std::nullopt);
 		remake     = std::exchange(_remakeAsk, false);
@@ -1487,16 +1512,16 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	// A copy can still finish its off-screen render while the player loads
 	const bool copyBusy = std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step != Step::kIdle && a_copy.step != Step::kDraw; });
 	if (_pendingLoad && !copyBusy) {
-		const auto result = StepSwitch(a_movie, a_menuInstance, _pendingLoad->body, _pendingLoad->change);
+		const auto result = StepLoad(a_movie, a_menuInstance, *_pendingLoad);
 		if (result != SwitchResult::kWaiting) {
 			const auto rel = std::move(_pendingLoad->rel);
 			_pendingLoad.reset();
 
 			if (result == SwitchResult::kFailed) {
-				logger::warn("Presets: couldn't load {} because the character wasn't ready", rel);
+				logger::warn("Presets: couldn't finish loading {}", rel);
 				Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, fs::path(rel).stem().string()), true);
 				RaceCamera::GetSingleton()->HoldFraming(false);
-			} else if (LoadPreset(a_movie, a_menuInstance, rel)) {
+			} else {
 				if (Prefs().pairPresetHead)
 					_pairedHeadAfterLoad = PairedHeadPath(rel);
 				_framingHeldUntil = _clock + kFramingHoldMax;
@@ -1507,8 +1532,6 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 				_framingModel     = player ? player->Get3D(false) : nullptr;
 				const auto* head  = _framingModel ? _framingModel->GetObjectByName("NPC Head [Head]") : nullptr;
 				_framingHeadAt    = head ? head->world.translate : RE::NiPoint3{};
-			} else {
-				RaceCamera::GetSingleton()->HoldFraming(false);
 			}
 		}
 	}
@@ -1673,42 +1696,40 @@ namespace
 	}
 }
 
-bool RacePresets::LoadFile(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_dataPath)
+RacePresets::SwitchResult RacePresets::StepLoad(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PendingLoad& a_load)
 {
-	// RaceMenu's own load, applying the whole preset to the player through skee
-	RE::GFxValue data;
-	a_movie->CreateObject(&data);
-	if (!CallCharGen(a_movie, "LoadPreset", a_dataPath, &data))
-		return false;
+	const auto path = std::format("{}\\{}", kPresetsDir, a_load.rel);
+	if (!a_load.applied) {
+		const auto result = StepSwitch(a_movie, a_menuInstance, a_load.body, a_load.change);
+		if (result != SwitchResult::kReady)
+			return result;
 
-	// Run RaceMenu's follow-up here. Its delayed slider reload and Papyrus tint requests can save the old tints and restore them
-	// over the preset. Clear the sculpt history through vertexEditor.unloadAssets, as RaceMenu does
-	RE::GFxValue vertexEditor;
-	if (a_menuInstance.GetMember("vertexEditor", &vertexEditor))
-		vertexEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
+		RE::GFxValue data;
+		a_movie->CreateObject(&data);
+		if (!CallCharGen(a_movie, "LoadPreset", path, &data))
+			return SwitchResult::kFailed;
+
+		RE::GFxValue vertexEditor;
+		if (a_menuInstance.GetMember("vertexEditor", &vertexEditor) && (vertexEditor.IsObject() || vertexEditor.IsDisplayObject()))
+			vertexEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
+
+		a_load.applied = true;
+		a_load.change.since = std::chrono::steady_clock::now();
+	}
+
+	// Loading the preset can itself start a rebuild. Let the movie advance before retrying the slider reload.
+	if (!CharacterReady(a_menuInstance, RE::PlayerCharacter::GetSingleton()))
+		return Since(a_load.change.since) < kSwitchMax ? SwitchResult::kWaiting : SwitchResult::kFailed;
 
 	// ReloadSliders rebuilds the model and can restore the race's colours. Apply the preset's look afterwards, then queue
 	// RSM_RequestTintSave and RSM_RequestTintLoad to refresh the makeup list and face tint
 	RE::GFxValue charGen;
-	if (GetCharGen(a_movie, charGen))
-		charGen.Invoke("ReloadSliders", nullptr, nullptr, 0);
-	ApplyLook(a_dataPath);
+	if (!GetCharGen(a_movie, charGen) || !charGen.Invoke("ReloadSliders", nullptr, nullptr, 0))
+		return SwitchResult::kFailed;
+	ApplyLook(path);
 	SendModEvent("RSM_RequestTintSave");
 	SendModEvent("RSM_RequestTintLoad");
-	return true;
-}
-
-bool RacePresets::LoadPreset(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::string& a_rel)
-{
-	const auto name = fs::path(a_rel).stem().string();
-	const bool ok   = LoadFile(a_movie, a_menuInstance, std::format("{}\\{}", kPresetsDir, a_rel));
-
-	// A load shows for itself, so only a failure's noted
-	if (!ok) {
-		logger::warn("Presets: couldn't load {}", a_rel);
-		Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, name), true);
-	}
-	return ok;
+	return SwitchResult::kReady;
 }
 
 bool RacePresets::SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name)
