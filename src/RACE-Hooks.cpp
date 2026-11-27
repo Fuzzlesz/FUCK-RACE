@@ -30,7 +30,7 @@ namespace Hooks
 		{
 			func(a_this);
 			if (!g_advancingRaceMenu)
-				RaceCamera::GetSingleton()->RestoreSliderViewAfterNativeUpdate(a_this->cameraRoot.get());
+				RaceCamera::GetSingleton()->RestoreComposedViewAfterNativeUpdate(a_this->cameraRoot.get());
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;

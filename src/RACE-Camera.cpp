@@ -152,8 +152,8 @@ void RaceCamera::BeginSessionIfNeeded()
 		return;
 
 	FUCK::CameraSessionOptions opts;
-	opts.client  = this;
-	opts.flags   = FUCK::CameraSessionFlags::kPresetHotkeys | FUCK::CameraSessionFlags::kResumable;
+	opts.client = this;
+	opts.flags  = FUCK::CameraSessionFlags::kPresetHotkeys | FUCK::CameraSessionFlags::kResumable;
 	FUCK::BeginCameraSession(opts);
 }
 
@@ -192,16 +192,26 @@ void RaceCamera::Revert()
 
 void RaceCamera::RestoreNativeView()
 {
-
 	// Check the composed view before FUCK takes off its offsets. A newer engine write takes precedence over the saved native value
-	auto* camera = RE::PlayerCamera::GetSingleton();
-	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
-	const auto latePosition = std::exchange(_lateNativePosition, std::nullopt);
-	const auto lateRotation = std::exchange(_lateNativeRotation, std::nullopt);
-	const bool restoreLatePosition = root && _composedSliderView && latePosition &&
-		NearlyEqual(root->local.translate, _composedSliderView->position);
-	const bool restoreLateRotation = root && _composedSliderView && lateRotation &&
-		root->local.rotate == _composedSliderView->rotation;
+	auto*      camera              = RE::PlayerCamera::GetSingleton();
+	auto*      root                = camera ? camera->cameraRoot.get() : nullptr;
+	const auto latePosition        = std::exchange(_lateNativePosition, std::nullopt);
+	const auto lateRotation        = std::exchange(_lateNativeRotation, std::nullopt);
+	const bool restoreLatePosition = root && _composedView && latePosition &&
+	                                 NearlyEqual(root->local.translate, _composedView->position);
+	const bool restoreLateRotation = root && _composedView && lateRotation &&
+	                                 root->local.rotate == _composedView->rotation;
+
+	// Unblend our tab ease first, so FUCK can recognise and undo the transform it applied.
+	const auto unblended       = std::exchange(_tabViewUnblended, std::nullopt);
+	const bool unblendPosition = root && _composedView && unblended &&
+	                             NearlyEqual(root->local.translate, _composedView->position);
+	const bool unblendRotation = root && _composedView && unblended &&
+	                             root->local.rotate == _composedView->rotation;
+	if (unblendPosition)
+		root->local.translate = unblended->position;
+	if (unblendRotation)
+		root->local.rotate = unblended->rotation;
 	FUCK::RevertCamera(this);
 
 	// Undo our correction component by component. RaceMenu may already have moved or turned the camera in its input handler
@@ -210,14 +220,14 @@ void RaceCamera::RestoreNativeView()
 		return;
 
 	const bool restorePosition = restoreLatePosition || (corrected && NearlyEqual(root->local.translate, _shownCameraView.position) &&
-		!NearlyEqual(_nativeCameraView.position, _shownCameraView.position));
+															!NearlyEqual(_nativeCameraView.position, _shownCameraView.position));
 	const bool restoreRotation = restoreLateRotation || (corrected && root->local.rotate == _shownCameraView.rotation &&
-		!(_nativeCameraView.rotation == _shownCameraView.rotation));
+															!(_nativeCameraView.rotation == _shownCameraView.rotation));
 	if (restorePosition)
 		root->local.translate = restoreLatePosition ? *latePosition : _nativeCameraView.position;
 	if (restoreRotation)
 		root->local.rotate = restoreLateRotation ? *lateRotation : _nativeCameraView.rotation;
-	if (restorePosition || restoreRotation) {
+	if (restorePosition || restoreRotation || unblendPosition || unblendRotation) {
 		RE::NiUpdateData ctx;
 		root->Update(ctx);
 	}
@@ -241,7 +251,7 @@ namespace
 		forward.Unitize();
 
 		auto right = blend(0);
-		right = right - forward * right.Dot(forward);
+		right      = right - forward * right.Dot(forward);
 		if (right.Dot(right) < 0.0001f)
 			return a_from;
 		right.Unitize();
@@ -249,7 +259,7 @@ namespace
 
 		RE::NiMatrix3 result;
 		for (int i = 0; i < 3; ++i) {
-			const auto& v = axes[i];
+			const auto& v      = axes[i];
 			result.entry[0][i] = v.x;
 			result.entry[1][i] = v.y;
 			result.entry[2][i] = v.z;
@@ -273,20 +283,20 @@ void RaceCamera::ApplyRaceMenuCamera()
 	if (!root || !base)
 		return;
 
-	using Clock = std::chrono::steady_clock;
-	const auto now = Clock::now();
-	const auto* race   = player->GetRace();
-	const bool female  = base->IsFemale();
-	const bool sliders = RaceWidget::GetSingleton()->IsOnSlidersTab();
+	using Clock            = std::chrono::steady_clock;
+	const auto     now     = Clock::now();
+	const auto*    race    = player->GetRace();
+	const bool     female  = base->IsFemale();
+	const bool     sliders = RaceWidget::GetSingleton()->IsOnSlidersTab();
 	const MenuView native{ root->local.translate, root->local.rotate };
 
 	if (race != _cameraRace || (!sliders && female != _cameraFemale)) {
 		// The first race change after a sex switch has a saved slider view to give back
 		if (sliders && race != _cameraRace && _sexSliderCameraView) {
 			// Start from the last corrected view, including its widescreen correction
-			const auto& saved = *_sexSliderCameraView;
-			const bool cached = _wideCached && NearlyEqual(_wideCachedBase.position, saved.position) &&
-				_wideCachedBase.rotation == saved.rotation;
+			const auto& saved  = *_sexSliderCameraView;
+			const bool  cached = _wideCached && NearlyEqual(_wideCachedBase.position, saved.position) &&
+			                    _wideCachedBase.rotation == saved.rotation;
 			const MenuView from{ cached ? _wideCachedPos : saved.position, saved.rotation };
 			_raceViewHandoff = RaceViewHandoff{ from, _lastNativeSliderView.value_or(native), native, now, now, std::nullopt };
 		} else {
@@ -297,31 +307,32 @@ void RaceCamera::ApplyRaceMenuCamera()
 		_sexSliderCameraView.reset();
 		_sliderHeadHeight.reset();
 		_sliderSexChangedAt = {};
-		_wideCached = false;
-		_wideHasStep = false;
+		_wideCached         = false;
+		_wideHasStep        = false;
 	} else if (sliders && female != _cameraFemale && _lastSliderView) {
 		_raceViewHandoff.reset();
 		if (!_sliderOrigin) {
-			_sliderOrigin = _lastSliderView;
+			_sliderOrigin       = _lastSliderView;
 			_sliderOriginFemale = _cameraFemale;
 		}
 		_sexSliderCameraView = _sliderOrigin->view;
-		_sliderSexChangedAt = female != _sliderOriginFemale ? now : Clock::time_point{};
+		_sliderSexChangedAt  = female != _sliderOriginFemale ? now : Clock::time_point{};
 		_sliderHeadHeight.reset();
 	}
 	_cameraRace   = race;
 	_cameraFemale = female;
 
 	// The actor's sex can change before the skinned head lands. Let the head settle, then move the saved view by the height delta once
-	const auto* face = sliders ? player->GetFaceNodeSkinned() : nullptr;
-	const auto* head = face ? PlayerHead() : nullptr;
-	const auto headHeight = head && std::isfinite(head->world.translate.z) ?
-		std::optional<float>(head->world.translate.z) : std::nullopt;
+	const auto* face       = sliders ? player->GetFaceNodeSkinned() : nullptr;
+	const auto* head       = face ? PlayerHead() : nullptr;
+	const auto  headHeight = head && std::isfinite(head->world.translate.z) ?
+	                             std::optional<float>(head->world.translate.z) :
+	                             std::nullopt;
 	if (sliders && _sliderOrigin && _sliderSexChangedAt != Clock::time_point{}) {
 		using namespace std::chrono_literals;
 		if (headHeight) {
 			if (!_sliderHeadHeight || std::abs(*headHeight - *_sliderHeadHeight) > 0.5f) {
-				_sliderHeadHeight = headHeight;
+				_sliderHeadHeight  = headHeight;
 				_sliderHeadStillAt = now;
 			}
 			const auto elapsed = now - _sliderSexChangedAt;
@@ -351,7 +362,7 @@ void RaceCamera::ApplyRaceMenuCamera()
 	if (sliders && (headHeight || !_lastSliderView))
 		_lastSliderView = SliderView{ baseView, headHeight, face };
 
-	MenuView shown = baseView;
+	MenuView shown     = baseView;
 	root->local.rotate = shown.rotation;
 	(void)WideScreenPos(*root, baseView.position, shown.position);
 
@@ -363,12 +374,12 @@ void RaceCamera::ApplyRaceMenuCamera()
 		if (!handoff.easeAt) {
 			if (!NearlyEqual(native.position, handoff.lastNative.position) || !(native.rotation == handoff.lastNative.rotation)) {
 				handoff.lastNative = native;
-				handoff.stillAt = now;
+				handoff.stillAt    = now;
 			}
 
 			// RaceMenu can report the new race before its camera leaves the previous sex-change view
 			const bool reaimed = !NearlyEqual(native.position, handoff.previousNative.position) ||
-				!(native.rotation == handoff.previousNative.rotation);
+			                     !(native.rotation == handoff.previousNative.rotation);
 			const auto elapsed = now - handoff.startedAt;
 			if ((reaimed && elapsed >= 150ms && now - handoff.stillAt >= 100ms && headHeight) || elapsed >= 750ms)
 				handoff.easeAt = now;
@@ -380,7 +391,7 @@ void RaceCamera::ApplyRaceMenuCamera()
 			if (progress >= 1.0f) {
 				_raceViewHandoff.reset();
 			} else {
-				const float t = progress * progress * (3.0f - 2.0f * progress);
+				const float t  = progress * progress * (3.0f - 2.0f * progress);
 				shown.position = handoff.from.position + (shown.position - handoff.from.position) * t;
 				shown.rotation = BlendCameraRotation(handoff.from.rotation, shown.rotation, t);
 			}
@@ -426,12 +437,12 @@ bool RaceCamera::WideScreenPos(const RE::NiNode& a_root, const RE::NiPoint3& a_r
 		return true;
 	}
 
-	_wideStep              = forward * -((scale - 1.0f) * depth);
-	_wideHasStep           = true;
-	_wideCachedBase        = { a_raceMenuPos, a_root.local.rotate };
-	_wideCachedPos         = a_raceMenuPos + _wideStep;
-	_wideCached            = true;
-	a_out                  = _wideCachedPos;
+	_wideStep       = forward * -((scale - 1.0f) * depth);
+	_wideHasStep    = true;
+	_wideCachedBase = { a_raceMenuPos, a_root.local.rotate };
+	_wideCachedPos  = a_raceMenuPos + _wideStep;
+	_wideCached     = true;
+	a_out           = _wideCachedPos;
 	return true;
 }
 
@@ -470,44 +481,50 @@ void RaceCamera::ApplyFaceFraming()
 		FUCK::SetCameraPartFraming(this, part, FACE_SIZE);
 		FUCK::SetCameraBodyFraming(this, true, rect);
 	} else {
-		FUCK::SetCameraFramingKeepsView(this, false);
-		FUCK::SetCameraPartFraming(this, nullptr);
+		FUCK::SetCameraFramingKeepsView(this, true);
+		// Clearing the part while the view is kept avoids resetting the orbit, zoom and subject.
 		if (!_faceWasFramed)
 			FUCK::SetCameraBodyFraming(this, false, rect);
+		FUCK::SetCameraPartFraming(this, nullptr);
+		FUCK::SetCameraFramingKeepsView(this, false);
+		if (_faceWasFramed)
+			FUCK::SetCameraPartFraming(this, nullptr);  // Recalculate body framing with the face adjustment gone.
 	}
 	_faceFramed = _faceWanted;
 }
 
-void RaceCamera::RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root)
+void RaceCamera::RestoreComposedViewAfterNativeUpdate(RE::NiNode* a_root)
 {
 	const auto* widget = RaceWidget::GetSingleton();
-	if (!a_root || !_composedSliderView || !widget->IsRaceMenuOpen() || !widget->IsOnSlidersTab() ||
+	if (!a_root || !_composedView || !widget->IsRaceMenuOpen() ||
 		widget->IsSystemMenuTakingInput() || widget->IsFittingRoomOpen() || !FUCK::IsCameraSessionActive(this))
 		return;
 
-	auto*       player = RE::PlayerCharacter::GetSingleton();
-	const auto* base   = player ? player->GetActorBase() : nullptr;
-	if (!base)
-		return;
-	const bool changingTrackedView = _sexSliderCameraView || _raceViewHandoff;
-	const bool changingSex = player->GetRace() == _cameraRace && base->IsFemale() != _cameraFemale;
-	if (!changingTrackedView && !changingSex)
-		return;
+	if (!_faceFramed && !_tabViewFrom) {
+		if (!widget->IsOnSlidersTab())
+			return;
+		auto*       player              = RE::PlayerCharacter::GetSingleton();
+		const auto* base                = player ? player->GetActorBase() : nullptr;
+		const bool  changingTrackedView = _sexSliderCameraView || _raceViewHandoff;
+		const bool  changingSex         = base && player->GetRace() == _cameraRace && base->IsFemale() != _cameraFemale;
+		if (!changingTrackedView && !changingSex)
+			return;
+	}
 
 	const auto* camera = RE::PlayerCamera::GetSingleton();
 	if (!camera || camera->cameraRoot.get() != a_root)
 		return;
 
 	// Keep the pose the framework composed, including the user's offsets. Save the native write for the next movie update
-	const auto& shown = *_composedSliderView;
-	const bool moved = !NearlyEqual(a_root->local.translate, shown.position);
-	const bool turned = !(a_root->local.rotate == shown.rotation);
+	const auto& shown  = *_composedView;
+	const bool  moved  = !NearlyEqual(a_root->local.translate, shown.position);
+	const bool  turned = !(a_root->local.rotate == shown.rotation);
 	if (moved) {
-		_lateNativePosition = a_root->local.translate;
+		_lateNativePosition     = a_root->local.translate;
 		a_root->local.translate = shown.position;
 	}
 	if (turned) {
-		_lateNativeRotation = a_root->local.rotate;
+		_lateNativeRotation  = a_root->local.rotate;
 		a_root->local.rotate = shown.rotation;
 	}
 	if (moved || turned) {
@@ -524,6 +541,7 @@ void RaceCamera::Update(float a_interval)
 	}
 
 	// Under FUCK's offsets, so they move from the corrected view
+	const bool wasFaceFramed = _faceFramed;
 	if (FUCK::IsCameraSessionActive(this)) {
 		ApplyRaceMenuCamera();
 		ApplyFaceFraming();
@@ -531,12 +549,45 @@ void RaceCamera::Update(float a_interval)
 
 	FUCK::UpdateCamera(this, a_interval);
 
-	_composedSliderView.reset();
-	if (widget->IsOnSlidersTab() && FUCK::IsCameraSessionActive(this)) {
-		const auto* camera = RE::PlayerCamera::GetSingleton();
-		const auto* root = camera ? camera->cameraRoot.get() : nullptr;
-		if (root)
-			_composedSliderView = MenuView{ root->local.translate, root->local.rotate };
+	const auto previous = std::exchange(_composedView, std::nullopt);
+	if (!FUCK::IsCameraSessionActive(this)) {
+		_tabViewFrom.reset();
+		return;
+	}
+
+	auto* camera = RE::PlayerCamera::GetSingleton();
+	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
+	if (!root) {
+		_tabViewFrom.reset();
+		return;
+	}
+
+	const MenuView composed{ root->local.translate, root->local.rotate };
+	if (wasFaceFramed != _faceFramed && previous) {
+		_tabViewFrom    = previous;
+		_tabViewElapsed = 0.0f;
+	}
+
+	// RaceMenu can choose a fresh native pose during a tab switch. Ease from the last
+	// displayed pose to the destination after the native camera and the framework have both run.
+	_composedView = composed;
+	if (_tabViewFrom) {
+		constexpr float TAB_VIEW_SECONDS = 0.24f;
+		const float     progress         = _tabViewElapsed / TAB_VIEW_SECONDS;
+		if (progress >= 1.0f) {
+			_tabViewFrom.reset();
+		} else {
+			const float t         = progress * progress * (3.0f - 2.0f * progress);
+			const auto& from      = *_tabViewFrom;
+			_tabViewUnblended     = composed;
+			root->local.translate = from.position + (composed.position - from.position) * t;
+			root->local.rotate    = t == 0.0f ? from.rotation : BlendCameraRotation(from.rotation, composed.rotation, t);
+			_composedView         = MenuView{ root->local.translate, root->local.rotate };
+
+			RE::NiUpdateData ctx;
+			root->Update(ctx);
+			_tabViewElapsed += std::clamp(a_interval, 0.0f, TAB_VIEW_SECONDS);
+		}
 	}
 }
 
@@ -590,7 +641,7 @@ void RaceCamera::UpdateWireframeLock()
 {
 	const auto* widget = RaceWidget::GetSingleton();
 	if (!widget->IsOnSculptTab() || !widget->IsVisible()) {
-		_wireframeLock = false;
+		_wireframeLock     = false;
 		_wireframeDragging = false;
 		_wireframeReleased = false;
 		return;
@@ -657,7 +708,7 @@ void RaceCamera::DriveCameraTab()
 		if (FUCK::IsInputDown(Keys::kGP_RB))
 			return;
 
-		float upDown    = InputAxis(Keys::kGP_Up,    Keys::kGP_Down);
+		float upDown    = InputAxis(Keys::kGP_Up, Keys::kGP_Down);
 		float rightLeft = InputAxis(Keys::kGP_Right, Keys::kGP_Left);
 
 		if (FUCK::IsInputDown(Keys::kGP_LB)) {
@@ -725,15 +776,17 @@ void RaceCamera::EndSession()
 {
 	RestoreNativeView();
 	FUCK::EndCameraSession(this);
-	_isTakenOver = false;
-	_faceWanted  = false;
-	_faceFramed  = false;
-	_framingHeld = false;
-	_wasFramed   = false;
-	_cameraRate  = DEFAULT_CAMERA_RATE;
+	_isTakenOver     = false;
+	_faceWanted      = false;
+	_faceFramed      = false;
+	_framingHeld     = false;
+	_wasFramed       = false;
+	_cameraRate      = DEFAULT_CAMERA_RATE;
 	_cameraCorrected = false;
 	_cameraRace      = nullptr;
-	_composedSliderView.reset();
+	_composedView.reset();
+	_tabViewFrom.reset();
+	_tabViewUnblended.reset();
 	_lateNativePosition.reset();
 	_lateNativeRotation.reset();
 	_lastSliderView.reset();
@@ -743,9 +796,9 @@ void RaceCamera::EndSession()
 	_sexSliderCameraView.reset();
 	_raceViewHandoff.reset();
 	_lastNativeSliderView.reset();
-	_wideCached  = false;
-	_wideHasStep = false;
-	_wireframeLock = false;
+	_wideCached        = false;
+	_wideHasStep       = false;
+	_wireframeLock     = false;
 	_wireframeDragging = false;
 	_wireframeReleased = false;
 }

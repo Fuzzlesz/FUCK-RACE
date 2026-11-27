@@ -356,14 +356,8 @@ public:
 		const bool hovered = mouse.x <= _lastPos.x + _lastSize.x;
 
 		// Keep the panel's shortcuts available when the mouse is beside it.
-		using Keyboard = RE::BSWin32KeyboardDevice::Key;
-		constexpr Keyboard keys[]{
-			Keyboard::kSpacebar, Keyboard::kR, Keyboard::kF3, Keyboard::kF9,
-			Keyboard::kW, Keyboard::kA, Keyboard::kS, Keyboard::kD, Keyboard::kE,
-			Keyboard::kUp, Keyboard::kDown, Keyboard::kLeft, Keyboard::kRight, Keyboard::kEnter, Keyboard::kKP_Enter
-		};
-		const bool panelShortcut = RaceWidget::CanFocusSearch() && std::ranges::any_of(keys, [](Keyboard a_key) {
-			return FUCK::IsInputDown(static_cast<std::uint32_t>(a_key));
+		const bool panelShortcut = RaceWidget::CanFocusSearch() && std::ranges::any_of(RACE::Keys::Panels::kPresetKeyboardInput, [](std::uint32_t a_key) {
+			return FUCK::IsInputDown(a_key);
 		});
 		if (!hovered && !panelShortcut && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup))
 			flags = flags | FUCK::WindowFlags::kPassInputToGame;

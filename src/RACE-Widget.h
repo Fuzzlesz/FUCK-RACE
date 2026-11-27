@@ -88,7 +88,8 @@ private:
 	bool  DrawCameraSettings();
 	bool  DrawGeneralSettings();
 
-	float _windowScale = 1.0f;
+	float  _windowScale = 1.0f;
+	ImVec2 _lastLayoutSize{};
 
 	bool _uiHidden    = false;
 	bool _isMenuFaded = false;

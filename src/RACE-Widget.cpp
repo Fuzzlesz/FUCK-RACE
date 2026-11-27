@@ -19,6 +19,12 @@ namespace
 {
 	WidgetSettings& Prefs() { return RaceSettings::GetSingleton()->widget; }
 
+	float GamepadEquipIndent(float a_width)
+	{
+		return FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && RaceEquipManager::GetSingleton()->HasItems() ?
+		           a_width * 0.5f : 0.0f;
+	}
+
 	// RaceMenu fades modeSelect out whenever a full-screen panel takes over (name entry, colour field, overlays)
 	bool IsModeSelectFaded(const RE::GFxValue& a_menuInstance)
 	{
@@ -366,6 +372,7 @@ bool RaceWidget::IsOpen() const
 		auto  animManager = RaceAnimManager::GetSingleton();
 
 		animManager->InvalidateIdles();
+		self->_lastLayoutSize    = {};
 		self->_lastMode          = -1;
 		self->_uiHidden          = false;
 		self->_showSettings      = false;
@@ -474,6 +481,9 @@ void RaceWidget::Draw()
 	s_r3Pressed  = r3Down;
 
 	if (!IsVisible()) {
+		// Keep the right anchor in place while RaceMenu fades out its sliders and prepares the picker
+		if (_isMenuFaded)
+			FUCK::Dummy(_lastLayoutSize);
 		return;
 	}
 
@@ -510,8 +520,13 @@ void RaceWidget::Draw()
 		// RB held gives the pad to the colour panel, as it does the main one. Only the window, as focusing the colour field would start
 		// typing into its first channel
 		(void)UpdateGamepadFocus();
+		const float equipIndent = GamepadEquipIndent(baseWidth);
+		if (equipIndent > 0.0f)
+			FUCK::Indent(equipIndent);
 		showColor ? RaceColorPicker::GetSingleton()->Draw(baseWidth) : RaceColorPicker::GetSingleton()->DrawPartColor(baseWidth);
 		DrawCameraHelpMarkerSpace();
+		if (equipIndent > 0.0f)
+			FUCK::Unindent(equipIndent);
 	} else if (currentMode == 3) {
 		if (!isGamepad) {
 			DrawSculptPanel();
@@ -525,6 +540,7 @@ void RaceWidget::Draw()
 	FUCK::Dummy(ImVec2(0.0f, pad));
 
 	FUCK::EndGroup();
+	_lastLayoutSize = FUCK::GetItemRectSize();
 
 	FUCK::PopScale();
 }
@@ -1021,14 +1037,12 @@ void RaceWidget::UpdateBackButtonHold()
 
 float RaceWidget::DrawGamepadEquipCombo(float a_comboWidth, bool& a_requestFocus)
 {
-	auto eqManager = RaceEquipManager::GetSingleton();
-
-	if (FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad || !eqManager->HasItems()) {
+	const float alignOffset = GamepadEquipIndent(a_comboWidth);
+	if (alignOffset <= 0.0f)
 		return 0.0f;
-	}
 
-	float equipWidth  = a_comboWidth * 1.5f;
-	float alignOffset = equipWidth - a_comboWidth;
+	auto*       eqManager  = RaceEquipManager::GetSingleton();
+	const float equipWidth = a_comboWidth + alignOffset;
 
 	if (a_requestFocus) {
 		FUCK::SetKeyboardFocusHere(0);

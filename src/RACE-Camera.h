@@ -11,7 +11,7 @@ public:
 	// Around RaceMenu's movie update, which moves its camera
 	void Revert();
 	void Update(float a_interval);
-	void RestoreSliderViewAfterNativeUpdate(RE::NiNode* a_root);
+	void RestoreComposedViewAfterNativeUpdate(RE::NiNode* a_root);
 
 	void EndSession();
 	void ResetOffsets();
@@ -74,8 +74,13 @@ private:
 	bool     _cameraCorrected = false;
 
 	// RaceSexCamera can write after the movie and the framework have settled on a view
-	std::optional<MenuView> _composedSliderView;
-	std::optional<RE::NiPoint3> _lateNativePosition;
+	std::optional<MenuView> _composedView;
+	std::optional<MenuView> _tabViewFrom;
+	std::optional<MenuView> _tabViewUnblended;
+
+	float _tabViewElapsed = 0.0f;
+	
+	std::optional<RE::NiPoint3>  _lateNativePosition;
 	std::optional<RE::NiMatrix3> _lateNativeRotation;
 
 	struct SliderView
@@ -87,25 +92,28 @@ private:
 
 	// A sex change keeps the old view, with a one-time height correction after the new head is ready
 	const RE::TESRace* _cameraRace = nullptr;
-	bool _cameraFemale = false;
-	bool _sliderOriginFemale = false;
+	bool _cameraFemale             = false;
+	bool _sliderOriginFemale       = false;
+
 	std::optional<SliderView> _lastSliderView;
 	std::optional<SliderView> _sliderOrigin;
-	std::optional<MenuView> _sexSliderCameraView;
+	std::optional<MenuView>   _sexSliderCameraView;
 	struct RaceViewHandoff
 	{
 		MenuView from;
 		MenuView previousNative;
 		MenuView lastNative;
-		std::chrono::steady_clock::time_point startedAt;
-		std::chrono::steady_clock::time_point stillAt;
+
+		std::chrono::steady_clock::time_point                startedAt;
+		std::chrono::steady_clock::time_point                stillAt;
 		std::optional<std::chrono::steady_clock::time_point> easeAt;
 	};
 	std::optional<RaceViewHandoff> _raceViewHandoff;
-	std::optional<MenuView> _lastNativeSliderView;
+	std::optional<MenuView>        _lastNativeSliderView;
+
 	std::chrono::steady_clock::time_point _sliderSexChangedAt;
 	std::chrono::steady_clock::time_point _sliderHeadStillAt;
-	std::optional<float> _sliderHeadHeight;
+	std::optional<float>                  _sliderHeadHeight;
 
 	// Wider than 16:9: reuse the correction while the base camera stays put
 	MenuView _wideCachedBase;

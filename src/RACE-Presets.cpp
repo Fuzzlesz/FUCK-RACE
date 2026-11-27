@@ -62,6 +62,8 @@ namespace PresetJson
 
 namespace
 {
+	namespace PanelKeys = RACE::Keys::Panels;
+
 	// RaceMenu's own folder, as its file dialog has it, from the game's folder
 	constexpr const char* kPresetsDir = "Data\\SKSE\\Plugins\\CharGen\\Presets";
 
@@ -915,7 +917,7 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 
 // --- Files ---
 
-void RacePresets::Scan()
+std::vector<RacePresets::Entry> RacePresets::ScanFiles(const fs::path& a_portraits)
 {
 	std::vector<Entry> found;
 
@@ -942,19 +944,13 @@ void RacePresets::Scan()
 			entry.name        = it->path().stem().string();
 			entry.folder      = fs::path(entry.rel).parent_path().string();
 			entry.pairedHead  = PairedHeadPath(entry.rel);
-			entry.portrait    = PortraitPath(entry.rel);
+			entry.portrait    = (a_portraits / fs::path(entry.rel).replace_extension(".png")).string();
 			entry.fileTime    = WriteTime(it->path());
 			entry.headTime    = entry.pairedHead.empty() ? 0 : WriteTime(entry.pairedHead);
 			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >=
 			                    (entry.pairedHead.empty() ? entry.fileTime : std::max(entry.fileTime, entry.headTime));
 			found.push_back(std::move(entry));
 		}
-	}
-
-	{
-		std::scoped_lock lock(_lock);
-		for (auto& entry : found)
-			entry.crashed = _crashed.contains(Lower(entry.rel));
 	}
 
 	// The top folder first, then folders and names as a file list sorts them
@@ -966,11 +962,22 @@ void RacePresets::Scan()
 		return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
 	});
 
-	std::scoped_lock lock(_lock);
+	return found;
+}
+
+void RacePresets::MergeScan(std::vector<Entry> a_found)
+{
+	std::unordered_map<std::string_view, Entry*> previous;
+	previous.reserve(_entries.size());
+	for (auto& entry : _entries)
+		previous.emplace(entry.rel, &entry);
 
 	// What's already loaded and read carries over, where the file hasn't changed
-	for (auto& entry : found) {
-		if (auto* old = Find(entry.rel); old && old->fileTime == entry.fileTime) {
+	for (auto& entry : a_found) {
+		entry.crashed = _crashed.contains(Lower(entry.rel));
+		const auto it = previous.find(entry.rel);
+		if (it != previous.end() && it->second->fileTime == entry.fileTime) {
+			auto*      old      = it->second;
 			const bool sameHead = old->pairedHead == entry.pairedHead && old->headTime == entry.headTime;
 			if (!sameHead) {
 				entry.hasPortrait = false;
@@ -991,7 +998,33 @@ void RacePresets::Scan()
 			entry.damaged        = old->damaged;
 		}
 	}
-	_entries = std::move(found);
+	_entries = std::move(a_found);
+}
+
+// Refresh the browser while it slides in. Only the directory walk and file timestamps go to the worker.
+void RacePresets::UpdateOpeningScan()
+{
+	std::scoped_lock lock(_lock);
+	if (_openingScan.valid()) {
+		if (_openingScan.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+			return;
+		auto found = _openingScan.get();
+		if (!_scanAsk)
+			MergeScan(std::move(found));
+	}
+	if (_scanAsk) {
+		_scanAsk = false;
+		_openingScan = std::async(std::launch::async, ScanFiles, fs::path(ConfigDir()) / "portraits");
+	}
+}
+
+void RacePresets::Scan()
+{
+	auto found = ScanFiles(fs::path(ConfigDir()) / "portraits");
+	std::scoped_lock lock(_lock);
+	MergeScan(std::move(found));
+	if (_openingScan.valid())
+		_scanAsk = true;
 }
 
 void RacePresets::LoadFavourites()
@@ -1307,8 +1340,20 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	}
 	if (tabStep != 0) {
 		RE::GFxValue modeSelect;
-		if (a_menuInstance.GetMember("modeSelect", &modeSelect) && modeSelect.IsObject())
+		if (a_menuInstance.GetMember("modeSelect", &modeSelect) && modeSelect.IsObject()) {
 			modeSelect.Invoke(tabStep > 0 ? "nextCategory" : "previousCategory", nullptr, nullptr, 0);
+
+			// The widget sampled the old mode before the synthetic tab press.
+			RE::GFxValue mode;
+			if (modeSelect.Invoke("getMode", &mode, nullptr, 0) && mode.IsNumber()) {
+				const int newMode = static_cast<int>(mode.GetNumber());
+				if (newMode >= 0) {
+					if (newMode == 1 && _lastMode != 1)
+						_onTabAt = SteadySeconds();
+					_lastMode = newMode;
+				}
+			}
+		}
 	}
 
 	const bool open = IsWindowOpen();
@@ -1327,7 +1372,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	StepPortraits();
 
 	// Frame the face while the Presets tab is active, including the fade-in. RaceMenu can move its camera during a race or sex change
-	RaceCamera::GetSingleton()->SetFaceFraming(IsOnTab());
+	RaceCamera::GetSingleton()->SetFaceFraming(IsOnTab() || a_mode == 3);
 
 	// Hide racePanel and the bottom bars when RaceMenu shows them again or leaves a fade running after a quick tab change.
 	// Skip killTweensOf on a tab-step update so the destination tab's new fade-in can run
@@ -1364,13 +1409,14 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		return;
 	}
 
+	UpdateOpeningScan();
+
 	bool                                               scan   = false;
 	std::optional<std::string>                         load, save, duplicate, remove, retry;
 	std::optional<std::pair<std::string, std::string>> rename;
 	bool                                               remake = false, importHead = false;
 	{
 		std::scoped_lock lock(_lock);
-		scan       = std::exchange(_scanAsk, false);
 		load       = std::exchange(_loadAsk, std::nullopt);
 		save       = std::exchange(_saveAsk, std::nullopt);
 		remake     = std::exchange(_remakeAsk, false);
@@ -1395,6 +1441,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_crashed.erase(Lower(*retry));
 		SaveFavourites();
 		if (auto* entry = Find(*retry)) {
+			if (_openingScan.valid())
+				_scanAsk = true;
 			entry->crashed        = false;
 			entry->portraitFailed = false;
 			entry->hasPortrait    = false;
@@ -2031,6 +2079,7 @@ void RacePresets::RemoveCopy(Copy& a_copy)
 		LetGo(std::move(a_copy.ref));
 	a_copy.hair = nullptr;
 	a_copy.rel.clear();
+	a_copy.settledFace.reset();
 	a_copy.step    = Step::kIdle;
 	a_copy.dressed = 0;  // answers still on their way belong to a portrait that's gone
 	a_copy.drawn   = 0;
@@ -2108,6 +2157,8 @@ void RacePresets::StartPortraits(bool a_remake)
 void RacePresets::FinishCopy(Copy& a_copy, bool a_made)
 {
 	if (auto* entry = Find(a_copy.rel)) {
+		if (_openingScan.valid())
+			_scanAsk = true;
 		entry->hasPortrait    = a_made;
 		entry->portraitFailed = !a_made;
 		entry->image.Reset();
@@ -2170,6 +2221,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 			const auto job  = _lastJob;
 			a_copy.enableAt = -1.0;
 			a_copy.rebuilds = 0;
+			a_copy.settledFace.reset();
 			a_copy.dressed  = PackPortraitResult(job, PortraitResult::kWaiting);
 			a_copy.drawn    = PackPortraitResult(job, PortraitResult::kWaiting);
 			next(Step::kDress);
@@ -2240,6 +2292,25 @@ void RacePresets::StepCopy(Copy& a_copy)
 			}
 			if (waited < kBuildMax && !TexturesReady(face))
 				break;
+
+			if (a_copy.settledFace.get() != face) {
+				if (auto* anim = actor->GetFaceGenAnimationData()) {
+					anim->ClearExpressionOverride();
+					anim->Reset(0.0f, true, true, false, false);
+					RE::BSSpinLockGuard guard{ anim->lock };
+					for (auto* frame : { &anim->expressionKeyFrame, &anim->modifierKeyFrame, &anim->phenomeKeyFrame,
+					         &anim->expression3, &anim->modifier1, &anim->modifier3, &anim->phoneme1, &anim->phoneme3 }) {
+						if (frame->values && frame->count) {
+							std::fill_n(frame->values, frame->count, 0.0f);
+							frame->isUpdated = true;
+						}
+					}
+				}
+				a_copy.settledFace = RE::NiPointer<RE::NiAVObject>{ face };
+				RE::NiUpdateData update{};
+				a_copy.ref->Get3D()->Update(update);
+				break;
+			}
 
 			// Its bones placed from its own pose, as out of sight nothing else updates it, and the face is posed by them
 			RE::NiUpdateData update{};
@@ -2349,10 +2420,13 @@ void RacePresets::DrawWindow()
 	FUCK::Separator();
 
 	const bool focusSearch = !IsSettling() && !RacePartPicker::GetSingleton()->IsOpen() &&
-	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(PanelKeys::kSearchEvent, false);
 	const bool focusCards = DrawSearchRow(focusSearch);
-	if (FUCK::IsWindowAppearing())
+	if (FUCK::IsWindowAppearing()) {
 		_focusCardsOnOpen = true;
+		_showCardTips     = false;
+		_tipMouseAt       = FUCK::GetMousePos();
+	}
 	if (focusSearch || _searchActive)
 		_focusCardsOnOpen = false;
 	FUCK::BeginDisabled(focusSearch);
@@ -2393,7 +2467,10 @@ bool RacePresets::DrawSearchRow(bool a_focusSearch)
 	FUCK::SetCursorScreenPos(ImVec2(filterX, FUCK::GetCursorScreenPos().y));
 	FUCK::BeginDisabled(a_focusSearch);
 	const bool filtering = _filterSex >= 0 || !_filterRaces.empty();
-	if (FUCK::Button(ICON_FA_FILTER, filtering))
+	const bool filterPressed = FUCK::Button(ICON_FA_FILTER, filtering);
+	if (!a_focusSearch && FUCK::IsItemFocused() && PanelKeys::HasPanelPadFocus() && FUCK::IsKeyPressed(PanelKeys::kContextEvent, false))
+		FUCK::OpenPopup("##RACE_PresetFilterMenu");
+	else if (filterPressed)
 		FUCK::OpenPopup("##RACE_PresetFilter");
 	const ImVec2 filterMin = FUCK::GetItemRectMin();
 	_filterButtonWidth    = FUCK::GetItemRectMax().x - filterMin.x;
@@ -2424,7 +2501,11 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 	// Read again as the host opens it, as RaceMenu's movie update isn't there to ask, then the duplicates and deletes asked for
 	const double now  = FUCK::GetTime();
 	bool         scan = now - _hostDrawnAt > 1.0;
-	_hostDrawnAt      = now;
+	if (scan) {
+		_showCardTips = false;
+		_tipMouseAt   = FUCK::GetMousePos();
+	}
+	_hostDrawnAt = now;
 	std::optional<std::string> duplicate, remove;
 	{
 		std::scoped_lock lock(_lock);
@@ -2472,7 +2553,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 	FUCK::PushID("##RACE_PresetsHosted");
 	FUCK::BeginChild("##RACE_PresetsHostedBox", ImVec2(0.0f, a_height), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	const bool focusSearch = FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
-	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(PanelKeys::kSearchEvent, false);
 	const bool focusCards = DrawSearchRow(focusSearch);
 	FUCK::BeginDisabled(focusSearch);
 	if (_footerHeight <= 0.0f)
@@ -2615,7 +2696,8 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 
 	if (_entries.empty()) {
 		FUCK::BeginChild("##RACE_PresetCards", ImVec2(0.0f, a_height));
-		FUCK::TextDisabledWrapped("$RACE_PresetNone"_T);
+		if (_hosted || !_openingScan.valid())
+			FUCK::TextDisabledWrapped("$RACE_PresetNone"_T);
 		FUCK::EndChild();
 		return false;
 	}
@@ -2634,20 +2716,44 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 	// with the search field and the footer
 	FUCK::BeginChild("##RACE_PresetCardsBox", ImVec2(0.0f, a_height), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	FUCK::BeginStickyList("##RACE_PresetCards", ImVec2(0.0f, 0.0f));
+	const bool gridFocused = FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+	const bool gridKeys    = gridFocused && !FUCK::IsAnyItemActive() &&
+	                         !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup);
+	if (gridKeys && FUCK::IsKeyPressed(ImGuiKey_Backspace, false))
+		_focusCardSize = true;
+	if (!_showCardTips) {
+		const ImVec2 mouse = FUCK::GetMousePos();
+		if (mouse.x != _tipMouseAt.x || mouse.y != _tipMouseAt.y)
+			_showCardTips = true;
+		else if (gridKeys && !a_focus) {
+			for (const auto key : { ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow,
+			         ImGuiKey_W, ImGuiKey_A, ImGuiKey_S, ImGuiKey_D, ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown,
+			         ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_GamepadLStickUp, ImGuiKey_GamepadLStickDown,
+			         ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight }) {
+				if (FUCK::IsKeyPressed(key, false)) {
+					_showCardTips = true;
+					break;
+				}
+			}
+		}
+	}
 	if (a_focus) {
 		FUCK::SetWindowFocus();
 		FUCK::SetNavCursorVisible(true);
 	}
 	// The Enter that submits the search focuses the cards. A later Enter or E loads a card
-	const bool keyboardAccept = !a_focus && (_hosted || !IsSettling()) && FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
+	const bool keyboardAccept = gridKeys && !a_focus && (_hosted || !IsSettling()) && FUCK::GetInputDevice() == FUCK::InputDevice::kMouseKeyboard &&
 		FUCK::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !FUCK::IsAnyItemActive() &&
 		!FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup) &&
 		!FUCK::IsModifierPressed(FUCK::Modifier::kCtrl) && !FUCK::IsModifierPressed(FUCK::Modifier::kAlt) &&
-		(FUCK::IsKeyPressed(ImGuiKey_E, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) || FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+		(FUCK::IsKeyPressed(PanelKeys::kAccept.keyboardEvent, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) ||
+		 FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false));
 	const Entry* acceptCard  = nullptr;
 	const Entry* focusedCard = nullptr;
 	bool         focusCard   = a_focus;
 	bool         openMenu    = false;
+	const bool   padMenu     = (_hosted || !IsSettling()) && PanelKeys::HasPanelPadFocus() &&
+	                           !FUCK::IsAnyItemActive() && FUCK::IsKeyPressed(PanelKeys::kContextEvent, false);
 	if (folders.empty())
 		FUCK::TextDisabledWrapped("$RACE_PresetNoMatch"_T);
 
@@ -2694,6 +2800,8 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 		if (!FUCK::StickyHeader(header.c_str(), nullptr, static_cast<int>(cards.size()), ImGuiTreeNodeFlags_DefaultOpen))
 			continue;
 
+		const auto gap = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing);
+		FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap.x, std::max(gap.x, gap.y)));
 		FUCK::CardGrid(cards.size(), sideFor(), 1.0f, true, [&](std::size_t a_index, float a_side) {
 			auto& entry = *cards[a_index];
 
@@ -2718,7 +2826,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 			desc.selected       = entry.rel == _selected;
 			desc.showStar       = true;
 			desc.favourite      = _favourites.contains(Lower(entry.rel));
-			desc.tooltipPicture = std::round(kPortraitShown * FUCK::GetResolutionScale());  // shown large over its tooltip
+			desc.tooltipPicture = _showCardTips ? std::round(kPortraitShown * FUCK::GetResolutionScale()) : 0.0f;  // shown large over its tooltip
 
 			const auto r       = FUCK::Card(desc);
 			const bool focused = FUCK::IsItemFocused();
@@ -2731,13 +2839,12 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 			}
 			if (keyboardAccept && (focused || (!acceptCard && entry.rel == _selected)))
 				acceptCard = &entry;
-			if (r.hovered && FUCK::IsMouseClicked(1)) {
+			if ((r.hovered && FUCK::IsMouseClicked(ImGuiMouseButton_Right)) || (focused && padMenu)) {
 				// Its menu, opened below, outside the card's own ID
 				_menuFor  = entry.rel;
 				_selected = entry.rel;
 				openMenu  = true;
-			}
-			if (r.favouriteAsked) {
+			} else if (r.favouriteAsked) {
 				ToggleFavourite(entry.rel);
 			} else if (r.clicked && !keyboardAccept && !a_focus) {
 				// The pad's A loads it, as does a second mouse click on the chosen card
@@ -2766,7 +2873,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 				FUCK::DrawCircleFilled(centre, radius, entry.damaged ? ImVec4(0.9f, 0.25f, 0.2f, 1.0f) : ImVec4(0.95f, 0.55f, 0.15f, 1.0f));
 			}
 
-			if (r.hovered && !r.favouriteAsked) {
+			if (_showCardTips && r.hovered) {
 				// Its path without the extension, as every preset here is a .jslot
 				std::string tip = fs::path(entry.rel).replace_extension().string();
 				if (entry.damaged)
@@ -2800,6 +2907,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 				}
 			}
 		});
+		FUCK::PopStyleVar();
 	}
 	if (focusCard && !folders.empty())
 		FUCK::SetScrollY(0.0f);
@@ -2897,6 +3005,11 @@ void RacePresets::DrawFooter()
 		for (int columns = 3; columns <= 7; ++columns)
 			sizes.push_back(std::format("{} {}", columns, "$RACE_PresetPerRow"_T));
 		int at = _cardColumns - 3;
+		if (std::exchange(_focusCardSize, false)) {
+			FUCK::SetWindowFocus();
+			FUCK::SetKeyboardFocusHere();
+			FUCK::SetNavCursorVisible(true);
+		}
 		FUCK::SetNextItemWidth(stepperW);
 		if (FUCK::EnumStepper("##RACE_PresetCardSize", &at, sizes, false)) {
 			_cardColumns = std::clamp(at + 3, 3, 7);
@@ -2906,13 +3019,11 @@ void RacePresets::DrawFooter()
 			FUCK::SetTooltip("$RACE_PresetCardSize"_T);
 	}
 
-	using Keyboard = RE::BSWin32KeyboardDevice::Key;
 	const bool padInput  = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
 	const auto drawApply = [&] {
 		const bool canApply = selected && !selected->damaged && Matches(*selected) && (_hosted || !IsSettling());
 		FUCK::BeginDisabled(!canApply);
-		if (FUCK::Hotkey("$RACE_PresetApply"_T, padInput ? RACE::Keys::kGP_A : static_cast<std::uint32_t>(Keyboard::kE),
-			-1, -1, false, false) && canApply)
+		if (PanelKeys::DrawShortcutButton("$RACE_PresetApply"_T, PanelKeys::kAccept) && canApply)
 			ApplyCard(*selected);
 		FUCK::EndDisabled();
 	};
@@ -3023,17 +3134,30 @@ void RacePresets::DrawFooter()
 	}
 
 	const bool shortcuts  = !typing && !entered && !IsSettling() && RaceWidget::CanFocusSearch();
-	const auto drawAction = [&](const char* label, Keyboard key, std::uint32_t pad, ImGuiKey keyEvent, ImGuiKey padEvent) {
-		const bool clicked = FUCK::Hotkey(label, padInput ? pad : static_cast<std::uint32_t>(key), -1, -1, false, false);
-		return clicked || (shortcuts && FUCK::IsKeyPressed(padInput ? padEvent : keyEvent, false));
+	const auto drawAction = [&](const char* label, const PanelKeys::Shortcut& key) {
+		const bool clicked = PanelKeys::DrawShortcutButton(label, key);
+		return clicked || (shortcuts && (!padInput || PanelKeys::HasPanelPadFocus()) && FUCK::IsKeyPressed(padInput ? key.gamepadEvent : key.keyboardEvent, false));
 	};
-	// The hotkey adds a row gap of its own at the start of a line. Keep the same gap as the row above.
+	const auto placeAction = [&](float a_textWidth, const PanelKeys::Shortcut& a_key) {
+		ImVec2 iconSize{};
+		FUCK::GetIconForKey(padInput ? a_key.gamepad : a_key.keyboard, &iconSize);
+		const float width = a_textWidth + iconSize.x + FUCK::Scale(32.0f);
+		if (FUCK::GetItemRectMax().x + spacing + width <= lineX + lineW) {
+			FUCK::SameLine();
+		} else {
+			FUCK::Dummy(ImVec2(0.0f, 0.0f));
+			FUCK::SameLine(0.0f, 0.0f);
+		}
+	};
+
+	// The icon button adds a row gap of its own at the start of a line. Keep the same gap as the row above.
 	FUCK::Dummy(ImVec2(0.0f, 0.0f));
 	FUCK::SameLine(0.0f, 0.0f);
 	drawApply();
 
-	FUCK::SameLine();
-	if (drawAction("$RACE_PartsRandom"_T, Keyboard::kF3, RACE::Keys::kGP_L3, ImGuiKey_F3, ImGuiKey_GamepadL3)) {
+	const char* randomLabel = "$RACE_PartsRandom"_T;
+	placeAction(FUCK::CalcTextSize(randomLabel).x, PanelKeys::kRandom);
+	if (drawAction(randomLabel, PanelKeys::kRandom)) {
 		std::vector<const Entry*> choices;
 		for (const auto& entry : _entries) {
 			if (entry.bodyRead && !entry.damaged && entry.missingMods.empty() && entry.rel != _selected && Matches(entry))
@@ -3047,27 +3171,19 @@ void RacePresets::DrawFooter()
 		}
 	}
 
+
 	const char* importLabel = "$RACE_PresetImportHead"_T;
-	const float importW     = FUCK::CalcTextSize(importLabel).x + FUCK::Scale(56.0f);
-	if (FUCK::GetItemRectMax().x + spacing + importW <= lineX + lineW)
-		FUCK::SameLine();
-	if (drawAction(importLabel, Keyboard::kF9, RACE::Keys::kGP_X, ImGuiKey_F9, ImGuiKey_GamepadFaceLeft))
+	placeAction(FUCK::CalcTextSize(importLabel).x, PanelKeys::kImportHead);
+	if (drawAction(importLabel, PanelKeys::kImportHead))
 		_importHeadAsk = true;
 
-	// Keep the same space for Remake and Stop, so neither label can move the other actions.
-	const char* remake     = "$RACE_PortraitsRemake"_T;
-	const char* stop       = "$RACE_PortraitsStop"_T;
-	const float portraitsW = std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x) + FUCK::Scale(56.0f);
-	const float portraitsX = std::max(lineX, lineX + lineW - portraitsW);
-	if (FUCK::GetItemRectMax().x + spacing <= portraitsX)
-		FUCK::SameLine();
-	else {
-		FUCK::Dummy(ImVec2(0.0f, 0.0f));
-		FUCK::SameLine(0.0f, 0.0f);
-	}
-	FUCK::SetCursorScreenPos(ImVec2(portraitsX, FUCK::GetCursorScreenPos().y));
+	// Use the longer label for wrapping, and keep the same focus ID when it changes.
+	const char* remake = "$RACE_PortraitsRemake"_T;
+	const char* stop   = "$RACE_PortraitsStop"_T;
+	placeAction(std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x), PanelKeys::kRemakePortraits);
+	const std::string portraitsLabel = std::string(making ? stop : remake) + "###RACE_RemakePortraits";
 	FUCK::BeginDisabled(_entries.empty());
-	if (drawAction(making ? stop : remake, Keyboard::kR, RACE::Keys::kGP_R3, ImGuiKey_R, ImGuiKey_GamepadR3) && !_entries.empty()) {
+	if (drawAction(portraitsLabel.c_str(), PanelKeys::kRemakePortraits) && !_entries.empty()) {
 		if (making)
 			_stopAsk = true;
 		else

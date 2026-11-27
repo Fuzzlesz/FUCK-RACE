@@ -31,6 +31,8 @@ namespace PartTagJson
 
 namespace
 {
+	namespace PanelKeys = RACE::Keys::Panels;
+
 	constexpr double kEntrySlider = 2.0;    // RaceMenuDefines ENTRY_TYPE_SLIDER
 	constexpr double kTintHair    = 128.0;  // RaceMenuDefines TINT_TYPE_HAIR
 
@@ -594,28 +596,6 @@ namespace
 		RE::GFxValue panel, visible;
 		return a_menuInstance.GetMember("partsPanel", &panel) && panel.IsDisplayObject() && panel.GetMember("_visible", &visible) &&
 		       visible.IsBool() && visible.GetBool();
-	}
-
-	// The hint row's keys: E and Tab, or the pad's A and B, as RaceMenu's own panel has them
-	FUCK::ManagedHotkey& AcceptKey()
-	{
-		static FUCK::ManagedHotkey key{ RACE::Keys::kKB_E, RACE::Keys::kGP_A };
-		return key;
-	}
-	FUCK::ManagedHotkey& CancelKey()
-	{
-		static FUCK::ManagedHotkey key{ RACE::Keys::kKB_Tab, RACE::Keys::kGP_B };
-		return key;
-	}
-	FUCK::ManagedHotkey& CompareKey()
-	{
-		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kLeftAlt), RACE::Keys::kGP_X };
-		return key;
-	}
-	FUCK::ManagedHotkey& RandomKey()
-	{
-		static FUCK::ManagedHotkey key{ static_cast<std::uint32_t>(RE::BSWin32KeyboardDevice::Key::kF3), RACE::Keys::kGP_L3 };
-		return key;
 	}
 
 	const std::string kNoGroup = "##all";  // the one group the list has without plugin headers
@@ -1222,7 +1202,7 @@ void RacePartPicker::Draw()
 	const float spacing = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
 	const bool  settled = FUCK::GetTime() - _openedAt >= kSettle;
 
-	const bool focusSearch = settled && RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(ImGuiKey_Space, false);
+	const bool focusSearch = settled && RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(PanelKeys::kSearchEvent, false);
 
 	const bool        anyOn    = std::ranges::any_of(_plugins, &PluginFilter::on);
 	const auto        pluginOn = [&](const std::string& a_plugin) {
@@ -1242,7 +1222,7 @@ void RacePartPicker::Draw()
 	const Part*                  chosenPart         = nullptr;
 	std::optional<std::uint32_t> focused;  // the row the keys or the pad are on
 	bool                         activeBeforeSearch = false;
-	const bool                   tabPressed         = FUCK::IsKeyPressed(ImGuiKey_Tab, false);
+	const bool                   tabPressed         = FUCK::IsKeyPressed(PanelKeys::kCancel.keyboardEvent, false);
 	bool                         tabLeavesSearch    = false;
 	bool                         searchSubmitted    = false;
 	bool                         filtersFocused     = false;
@@ -1268,6 +1248,7 @@ void RacePartPicker::Draw()
 		// The parts by plugin, each under a header that folds, as FUCK's sidebar has its groups, in a list whose headers stay put
 		FUCK::BeginStickyList("##RACE_PartList", ImVec2(0.0f, 0.0f));
 		partsPane = FUCK::BeginNavPane();
+		const bool listAppearing = FUCK::IsWindowAppearing();
 		if (searchSubmitted || (_scrollToSelected && !focusSearch && !_searchActive)) {
 			FUCK::SetWindowFocus();
 			FUCK::SetNavCursorVisible(true);
@@ -1346,9 +1327,11 @@ void RacePartPicker::Draw()
 				}
 				// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
 				if (chosen && _scrollToSelected && !focusSearch && !_searchActive) {
-					FUCK::SetKeyboardFocusHere(-1);
+					if (!FUCK::IsItemFocused())
+						FUCK::SetKeyboardFocusHere(-1);
 					FUCK::SetScrollHereY(0.5f);
-					_scrollToSelected = false;
+					// On first open the child gets its scroll range and the focus request lands on the next frame
+					_scrollToSelected = listAppearing;
 				}
 				if (focusRow && (chosen || focusFirst)) {
 					FUCK::SetKeyboardFocusHere(-1);
@@ -1467,20 +1450,21 @@ void RacePartPicker::Draw()
 	_hintScale            = measuring || hintsRoom <= 0.0f ? 1.0f : std::clamp(hintsRoom / _hintFullW, 0.6f, 1.0f);
 	if (measuring)
 		FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
-	const auto hintFlags = FUCK::HotkeyFlags::kAlignNear | FUCK::HotkeyFlags::kLabelRight | FUCK::HotkeyFlags::kCtrlToRebind |
-	                       FUCK::HotkeyFlags::kAlwaysHighlight | FUCK::HotkeyFlags::kRegularLabel;
-	const float hintsX = FUCK::GetCursorScreenPos().x;
-	const float s      = _hintScale;
-	if (FUCK::DrawManagedHotkey("$RACE_PartsAccept"_T, AcceptKey(), hintFlags, s, s) && settled && !searchSubmitted)
+	const float hintsX   = FUCK::GetCursorScreenPos().x;
+	const float s        = _hintScale;
+	const auto  drawHint = [&](const char* label, const PanelKeys::Shortcut& key) {
+		return PanelKeys::DrawShortcutButton(label, key, s);
+	};
+	if (drawHint("$RACE_PartsAccept"_T, PanelKeys::kAccept) && settled && !searchSubmitted)
 		_acceptAsk = _selected;
 	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	if (FUCK::DrawManagedHotkey("$RACE_PartsCancel"_T, CancelKey(), hintFlags, s, s) && !tabLeavesSearch)
+	if (drawHint("$RACE_PartsCancel"_T, PanelKeys::kCancel) && !tabLeavesSearch)
 		_cancelAsk = true;
 	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	(void)FUCK::DrawManagedHotkey("$RACE_PartsCompare"_T, CompareKey(), hintFlags, s, s);
+	(void)drawHint("$RACE_PartsCompare"_T, PanelKeys::kCompare);
 	const bool compareHeld = FUCK::IsItemActive();  // held with the mouse, as with the key
 	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	if (FUCK::DrawManagedHotkey("$RACE_PartsRandom"_T, RandomKey(), hintFlags, s, s) && settled)
+	if (drawHint("$RACE_PartsRandom"_T, PanelKeys::kRandom) && settled)
 		_randomAsk = true;
 	if (measuring) {
 		_hintFullW = std::max(1.0f, FUCK::GetItemRectMax().x - hintsX);
@@ -1491,7 +1475,8 @@ void RacePartPicker::Draw()
 		// Enter and Esc can end an edit in InputText. Leave that press with the field
 		const bool editing = focusSearch || searchSubmitted || activeBeforeSearch || FUCK::IsAnyItemActive();
 		if (!editing && !filtersFocused && RaceWidget::CanFocusSearch() &&
-			(FUCK::IsKeyPressed(ImGuiKey_E, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) || FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
+			(FUCK::IsKeyPressed(PanelKeys::kAccept.keyboardEvent, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false) ||
+			 FUCK::IsKeyPressed(ImGuiKey_KeypadEnter, false)))
 			_acceptAsk = _selected;
 
 		// With the field unfocused, Esc clears the search first
@@ -1501,14 +1486,16 @@ void RacePartPicker::Draw()
 			else
 				_search.clear();
 		}
-		if ((tabPressed && !tabLeavesSearch) || FUCK::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+		if ((tabPressed && !tabLeavesSearch) || FUCK::IsKeyPressed(PanelKeys::kCancel.gamepadEvent, false))
 			_cancelAsk = true;
 
-		if (!editing && (FUCK::IsKeyPressed(ImGuiKey_F3, false) || FUCK::IsKeyPressed(ImGuiKey_GamepadL3, false)))
+		if (!editing && (FUCK::IsKeyPressed(PanelKeys::kRandom.keyboardEvent, false) ||
+		                 (PanelKeys::HasPanelPadFocus() && FUCK::IsKeyPressed(PanelKeys::kRandom.gamepadEvent, false))))
 			_randomAsk = true;
 
 		// The part it opened on while Compare's held, then back to the one chosen
-		const bool comparing = compareHeld || FUCK::IsKeyDown(ImGuiKey_LeftAlt) || FUCK::IsKeyDown(ImGuiKey_GamepadFaceLeft);
+		const bool comparing = compareHeld || FUCK::IsKeyDown(PanelKeys::kCompare.keyboardEvent) ||
+		                       (PanelKeys::HasPanelPadFocus() && FUCK::IsKeyDown(PanelKeys::kCompare.gamepadEvent));
 		if (comparing != _comparing) {
 			_comparing  = comparing;
 			_previewAsk = comparing ? _initial : _selected;

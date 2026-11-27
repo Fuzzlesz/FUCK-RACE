@@ -104,6 +104,7 @@ private:
 		RE::BGSColorForm*                hair     = nullptr;  // its own, as RaceMenu's load writes the preset's into it
 		double                           since    = 0.0;      // on the portraits' clock
 		double                           enableAt = -1.0;     // when it's enabled once dressed, -1 not set yet
+		RE::NiPointer<RE::NiAVObject>    settledFace;
 		int                              rebuilds = 0;        // times its head came out as the player's and was built again
 		// Each answer carries its job ID so an old callback can't write into a reused slot
 		std::atomic<std::uint64_t> dressed{ 0 };
@@ -133,6 +134,9 @@ private:
 		kArgonian
 	};
 
+	static std::vector<Entry> ScanFiles(const std::filesystem::path& a_portraits);
+	void MergeScan(std::vector<Entry> a_found);  // called with _lock held
+	void UpdateOpeningScan();
 	void Scan();
 	void LoadFavourites();
 	void SaveFavourites() const;
@@ -185,16 +189,17 @@ private:
 	bool        Matches(const Entry& a_entry) const;
 	std::size_t CountMissingPortraits() const;
 
-	mutable std::mutex    _lock;     // the entries, and the asks below, shared between drawing and the movie update
-	std::vector<Entry>    _entries;
-	std::set<std::string> _favourites;
-	std::set<std::string> _crashed;  // lower case rels whose portrait the game went down making
-	std::string           _selected;
-	std::string           _search;
-	std::atomic<bool>     _searchActive{ false };
-	float                 _filterButtonWidth = 0.0f;
-	float                 _pairHeadWidth     = 0.0f;
-	bool                  _favouritesOnly    = false;
+	mutable std::mutex              _lock;     // the entries, and the asks below, shared between drawing and the movie update
+	std::vector<Entry>              _entries;
+	std::future<std::vector<Entry>> _openingScan;
+	std::set<std::string>           _favourites;
+	std::set<std::string>           _crashed;  // lower case rels whose portrait the game went down making
+	std::string                     _selected;
+	std::string                     _search;
+	std::atomic<bool>               _searchActive{ false };
+	float                           _filterButtonWidth = 0.0f;
+	float                           _pairHeadWidth     = 0.0f;
+	bool                            _favouritesOnly    = false;
 
 	// How the cards are shown: their size, their order in a folder, and who they're for
 	enum Sort : int
@@ -261,6 +266,9 @@ private:
 	bool                _lastReplace       = false;
 	float               _footerHeight      = 0.0f;
 	float               _matchRaceSexWidth = 0.0f;
+	bool                _focusCardSize     = false;
+	bool                _showCardTips      = false;
+	ImVec2              _tipMouseAt{};
 	bool                _focusCardsOnOpen  = false;
 	std::string         _focusedCard;
 
