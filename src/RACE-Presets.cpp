@@ -2451,15 +2451,19 @@ void RacePresets::DrawWindow()
 	FUCK::PopFont();
 	if (hasPairedHead) {
 		const char* label = "$RACE_PresetPairHead"_T;
-		const float width = _pairHeadWidth > 0.0f ? _pairHeadWidth :
-			FUCK::CalcTextSize(label).x + 8.0f * widgetScale + FUCK::GetFrameHeight();
-		const float left = FUCK::GetItemRectMax().x + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+		const float left  = FUCK::GetItemRectMax().x + FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+
+		// Reserve the label's width, the gap, and the themed checkbox's default icon width before drawing the row.
+		FUCK::PushFont(FUCK::GetFont(FUCK::Font::kLight), textHeight);
+		const float labelWidth = FUCK::CalcTextSize(label).x;
+		FUCK::PopFont();
+		const float gap   = std::max(8.0f * widgetScale, FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing).x);
+		const float width = labelWidth + gap + std::round(36.0f * widgetScale);
+		const float x     = std::max(std::ceil(left), std::floor(right) - std::ceil(width));
 		FUCK::SameLine();
-		FUCK::SetCursorScreenPos(ImVec2(std::max(left, right - width), row.y));
+		FUCK::SetCursorScreenPos(ImVec2(x, row.y));
 		if (FUCK::Checkbox(label, &Prefs().pairPresetHead, false, true))
 			RaceSettings::GetSingleton()->Save();
-		// FUCK's measured row includes padding past the checkbox.
-		_pairHeadWidth = FUCK::GetItemRectSize().x - 16.0f * widgetScale;
 		if (FUCK::IsItemHovered())
 			FUCK::SetTooltip("$RACE_PresetPairHeadTip"_T);
 	}

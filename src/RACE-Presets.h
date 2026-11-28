@@ -201,7 +201,6 @@ private:
 	std::string                     _search;
 	std::atomic<bool>               _searchActive{ false };
 	float                           _filterButtonWidth = 0.0f;
-	float                           _pairHeadWidth     = 0.0f;
 	bool                            _favouritesOnly    = false;
 
 	// How the cards are shown: their size, their order in a folder, and who they're for
