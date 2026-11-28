@@ -921,31 +921,14 @@ bool RaceWidget::CanFocusSearch()
 bool RaceWidget::SearchBox(const char* a_id, std::string* a_text, float a_width, const char* a_tip,
 	ImGuiInputTextFlags a_flags, bool* a_active, bool a_focus)
 {
-	// One group, so what follows on its line goes beside the field rather than beside the glass
-	FUCK::BeginGroup();
+	if (a_focus)
+		FUCK::SetKeyboardFocusHere();
 	FUCK::SetNextItemWidth(a_width);
-	// EnterReturnsTrue reports submission, but the buffer receives edits each frame.
-	char buffer[2048];
-	strncpy_s(buffer, sizeof(buffer), a_text->c_str(), _TRUNCATE);
-	const bool submitted = FUCK::InputText(a_id, buffer, sizeof(buffer), a_flags);
-	if (*a_text != buffer)
-		*a_text = buffer;
+	const bool submitted = FUCK::FilterBox(a_id, a_text, a_flags);
 	if (a_active)
 		*a_active = FUCK::IsItemActive();
-	if (a_focus)
-		FUCK::SetKeyboardFocusHere(-1);
 	if (a_tip && FUCK::IsItemHovered() && a_text->empty())
 		FUCK::SetTooltip(a_tip);
-
-	// Laid over the field's far end. The group ends at the field's edge, so nothing moves the cursor back past the glass, which
-	// ImGui would take for growing the window by hand
-	const ImVec2 min  = FUCK::GetItemRectMin();
-	const ImVec2 max  = FUCK::GetItemRectMax();
-	const ImVec2 pad  = FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding);
-	const ImVec2 icon = FUCK::CalcTextSize(ICON_FA_MAGNIFYING_GLASS);
-	FUCK::SetCursorScreenPos(ImVec2(max.x - pad.x - icon.x, std::round(min.y + (max.y - min.y - icon.y) * 0.5f)));
-	FUCK::TextDisabled("%s", ICON_FA_MAGNIFYING_GLASS);
-	FUCK::EndGroup();
 	return submitted;
 }
 
