@@ -2405,6 +2405,15 @@ void RacePresets::StepCopy(Copy& a_copy)
 
 void RacePresets::DrawWindow()
 {
+	if (FUCK::IsWindowAppearing()) {
+		// The pad starts on the cards. Keyboard focus can still reach them through navigation or by submitting the search.
+		_focusCardsOnOpen = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
+		if (!_focusCardsOnOpen && FUCK::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+			FUCK::SetNavCursorVisible(false);
+		_showCardTips = false;
+		_tipMouseAt   = FUCK::GetMousePos();
+	}
+
 	// Match the picker list's text size. Cards still fill the panel width.
 	constexpr float scale = 0.9f;
 	FUCK::PushScale(scale);
@@ -2473,12 +2482,7 @@ void RacePresets::DrawWindow()
 	const bool focusSearch = !IsSettling() && !RacePartPicker::GetSingleton()->IsOpen() &&
 	                         RaceWidget::CanFocusSearch() && FUCK::IsKeyPressed(PanelKeys::kSearchEvent, false);
 	const bool focusCards = DrawSearchRow(focusSearch);
-	if (FUCK::IsWindowAppearing()) {
-		_focusCardsOnOpen = true;
-		_showCardTips     = false;
-		_tipMouseAt       = FUCK::GetMousePos();
-	}
-	if (focusSearch || _searchActive)
+	if (focusSearch || _searchActive || FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad)
 		_focusCardsOnOpen = false;
 	FUCK::BeginDisabled(focusSearch);
 
