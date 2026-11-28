@@ -235,6 +235,7 @@ private:
 	std::optional<std::string>                         _renameFrom;             // the preset being renamed, its name in the save field
 	bool                                               _focusSaveField = false;
 	std::string                                        _menuFor;                // the preset a card's right-click menu is open for
+	std::optional<ImVec2>                              _menuMouse;              // where the card's menu was opened with the mouse
 
 	Portraits _portraits;
 

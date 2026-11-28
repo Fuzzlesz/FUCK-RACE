@@ -2890,11 +2890,13 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 			}
 			if (keyboardAccept && (focused || (!acceptCard && entry.rel == _selected)))
 				acceptCard = &entry;
-			if ((r.hovered && FUCK::IsMouseClicked(ImGuiMouseButton_Right)) || (focused && padMenu)) {
+			const bool mouseMenu = r.hovered && FUCK::IsMouseClicked(ImGuiMouseButton_Right);
+			if (mouseMenu || (focused && padMenu)) {
 				// Its menu, opened below, outside the card's own ID
-				_menuFor  = entry.rel;
-				_selected = entry.rel;
-				openMenu  = true;
+				_menuFor   = entry.rel;
+				_menuMouse = mouseMenu ? std::optional{ FUCK::GetMousePos() } : std::nullopt;
+				_selected  = entry.rel;
+				openMenu   = true;
 			} else if (r.favouriteAsked) {
 				ToggleFavourite(entry.rel);
 			} else if (r.clicked && !keyboardAccept && !a_focus) {
@@ -2924,7 +2926,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 				FUCK::DrawCircleFilled(centre, radius, entry.damaged ? ImVec4(0.9f, 0.25f, 0.2f, 1.0f) : ImVec4(0.95f, 0.55f, 0.15f, 1.0f));
 			}
 
-			if (_showCardTips && r.hovered) {
+			if (_showCardTips && r.hovered && !mouseMenu) {
 				// Its path without the extension, as every preset here is a .jslot
 				std::string tip = fs::path(entry.rel).replace_extension().string();
 				if (entry.damaged)
@@ -2975,9 +2977,21 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 	_focusedCard = focusedCard ? focusedCard->rel : std::string{};
 
 	// The card menu handles rename, duplicate and Recycle Bin actions
+	constexpr const char* kCardMenu = "##RACE_PresetMenu";
 	if (openMenu)
-		FUCK::OpenPopup("##RACE_PresetMenu");
-	if (FUCK::BeginPopup("##RACE_PresetMenu")) {
+		FUCK::OpenPopup(kCardMenu);
+	if (_menuMouse && FUCK::IsPopupOpen(kCardMenu)) {
+		// Leave room for Skyrim's cursor and let the menu grow toward the middle of the screen. Keep the click point
+		// through the popup's first layout, when ImGui measures its size.
+		const ImVec2 mouse   = *_menuMouse;
+		const ImVec2 display = FUCK::GetDisplaySize();
+		const float  gap     = std::max(24.0f, 24.0f * FUCK::GetResolutionScale());
+		const bool   left    = mouse.x > display.x * 0.5f;
+		const bool   above   = mouse.y > display.y * 0.5f;
+		FUCK::SetNextWindowPos(ImVec2(mouse.x + (left ? -gap : gap), mouse.y + (above ? -gap : gap)),
+			ImGuiCond_Always, ImVec2(left ? 1.0f : 0.0f, above ? 1.0f : 0.0f));
+	}
+	if (FUCK::BeginPopup(kCardMenu)) {
 		const auto* entry = Find(_menuFor);
 		if (!_hosted && FUCK::Selectable("$RACE_PresetRename"_T)) {
 			// Its name in the save field, which renames it until it's emptied
