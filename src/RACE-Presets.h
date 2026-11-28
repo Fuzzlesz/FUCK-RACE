@@ -183,6 +183,7 @@ private:
 	void ApplyCard(const Entry& a_entry);  // with the lock held
 	void DrawFooter();
 	void FinishHeadImport(bool a_keepEditor = false);
+	void UpdatePresetFraming();
 	bool AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode);
 
 	Entry*      Find(const std::string& a_rel);
@@ -240,7 +241,6 @@ private:
 
 	// The portraits' clock, in seconds, which stands still while the game does, e.g. alt-tabbed, so no step times out then
 	double                                _clock           = 0.0;
-	double                                _clockStep       = 0.0;  // the last frame's move of it
 	std::chrono::steady_clock::time_point _clockAt;
 	double                                _holdCopiesUntil = 0.0;  // on that clock, while a load of the player's settles
 	std::array<Copy, 4>                   _copies;                 // most of a portrait is waiting on the game, so several are made at once
@@ -252,9 +252,12 @@ private:
 	RE::GPtr<RE::GFxMovieView> _headImportMovie;
 	RE::GFxValue               _headImportEditor;
 	std::atomic<bool>          _headImportDialogOpen{ false };
-	double                     _framingHeldUntil = -1.0;     // on the portraits' clock, -1 not held or still loading
-	double                     _framingLoadedAt  = 0.0;
-	double                     _framingStillFor  = 0.0;      // how long the head's been still since the load
+
+	std::chrono::steady_clock::time_point _framingTickAt;
+
+	double                     _framingElapsed   = -1.0;     // seconds since the load, -1 outside the camera settling period
+	double                     _framingLoadedAt  =  0.0;
+	double                     _framingStillFor  =  0.0;     // how long the head's been still since the load
 	RE::NiPoint3               _framingHeadAt{};
 	RE::NiAVObject*            _framingModel     = nullptr;  // the model at the load, compared only, to see it rebuilt
 	bool                       _framingRebuilt   = false;

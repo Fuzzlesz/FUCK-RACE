@@ -1243,6 +1243,33 @@ void RacePresets::FinishHeadImport(bool a_keepEditor)
 	_headImportDialogOpen = false;
 }
 
+// Camera settling is independent of sculpt mesh readiness. Keep following the head while the matcher is open.
+void RacePresets::UpdatePresetFraming()
+{
+	if (_framingElapsed < 0.0)
+		return;
+
+	const auto now = std::chrono::steady_clock::now();
+	const double step = (std::min)(std::chrono::duration<double>(now - _framingTickAt).count(), kClockStepMax);
+	_framingTickAt = now;
+	_framingElapsed += step;
+
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	auto* model = player ? player->Get3D(false) : nullptr;
+	const auto* head = model ? model->GetObjectByName("NPC Head [Head]") : nullptr;
+	const auto at = head ? head->world.translate : RE::NiPoint3{};
+	const bool still = head && at.GetDistance(_framingHeadAt) < kFramingStillMove;
+	_framingRebuilt |= model != _framingModel || (head && !still && _framingElapsed >= kFramingSettle);
+	_framingStillFor = still ? _framingStillFor + step : 0.0;
+	_framingHeadAt = at;
+
+	if (((_framingRebuilt || _framingElapsed >= kFramingNoRebuild) && _framingElapsed >= kFramingSettle &&
+	     _framingStillFor >= kFramingStill) || _framingElapsed >= kFramingHoldMax) {
+		RaceCamera::GetSingleton()->HoldFraming(false);
+		_framingElapsed = -1.0;
+	}
+}
+
 bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode)
 {
 	// RaceMenu clears the active dialog before it fades out. Its file chooser opens the matcher at
@@ -1257,7 +1284,29 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 			return true;
 		FinishHeadImport(a_mode == kSculptMode);
 	}
-	if (!_headImport || dialogPresent())
+	if ((!_headImport && _pairedHeadAfterLoad.empty()) || dialogPresent())
+		return false;
+
+	if (!_pairedHeadAfterLoad.empty()) {
+		// A newer choice supersedes a head that has not yet been imported.
+		bool superseded;
+		{
+			std::scoped_lock lock(_lock);
+			superseded = _loadAsk.has_value();
+		}
+		if (a_mode != 1 || !IsWindowOpen() || !Prefs().pairPresetHead || superseded) {
+			_pairedHeadAfterLoad.clear();
+		} else if (_framingElapsed < 0.0 || _framingElapsed >= kFramingSettle) {
+			if (CharacterReady(a_menuInstance, RE::PlayerCharacter::GetSingleton())) {
+				_headImport = std::move(_pairedHeadAfterLoad);
+				_pairedHeadAfterLoad.clear();
+			} else if (_clock - _framingLoadedAt >= kSwitchMax) {
+				_pairedHeadAfterLoad.clear();
+				Note("$RACE_PresetImportHeadFailed"_T, true);
+			}
+		}
+	}
+	if (!_headImport)
 		return false;
 
 	const auto path = std::move(*_headImport);
@@ -1324,6 +1373,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	if (a_mode == 1 && _lastMode != 1)
 		_onTabAt = SteadySeconds();
 	_lastMode = a_mode;
+	UpdatePresetFraming();
 	if (AdvanceHeadImport(a_movie, a_menuInstance, a_mode))
 		return;
 
@@ -1425,11 +1475,11 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 			if (result == SwitchResult::kFailed)
 				logger::warn("Presets: couldn't finish loading {}", _pendingLoad->rel);
 		}
-		if (_pendingLoad || _framingHeldUntil >= 0.0)
+		if (_pendingLoad || _framingElapsed >= 0.0)
 			RaceCamera::GetSingleton()->HoldFraming(false);
 		_pendingLoad.reset();
 		_pairedHeadAfterLoad.clear();
-		_framingHeldUntil = -1.0;
+		_framingElapsed = -1.0;
 		return;
 	}
 
@@ -1442,7 +1492,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	{
 		std::scoped_lock lock(_lock);
 		if (!_pendingLoad || !_pendingLoad->applied)
-		load       = std::exchange(_loadAsk, std::nullopt);
+			load = std::exchange(_loadAsk, std::nullopt);
 		save       = std::exchange(_saveAsk, std::nullopt);
 		remake     = std::exchange(_remakeAsk, false);
 		importHead = std::exchange(_importHeadAsk, false);
@@ -1500,7 +1550,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_pairedHeadAfterLoad.clear();
 		_pendingLoad = PendingLoad{ *load, _raceSexSafe && Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
-		_framingHeldUntil = -1.0;
+		_framingElapsed = -1.0;
 	}
 	// Keep new copies on hold through the load and for kLoadHold afterwards. A copy's Papyrus work can delay
 	// RaceMenu's tint and hair colour updates on the player
@@ -1524,7 +1574,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 			} else {
 				if (Prefs().pairPresetHead)
 					_pairedHeadAfterLoad = PairedHeadPath(rel);
-				_framingHeldUntil = _clock + kFramingHoldMax;
+				_framingTickAt    = std::chrono::steady_clock::now();
+				_framingElapsed   = 0.0;
 				_framingLoadedAt  = _clock;
 				_framingStillFor  = 0.0;
 				_framingRebuilt   = false;
@@ -1536,27 +1587,6 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		}
 	}
 
-	// Wait for the rebuilt head to hold still before moving the camera onto it. The old head can look still before rebuilding starts.
-	// Allow for loads that keep the same model, and release at kFramingHoldMax even if the head is still moving
-	if (_framingHeldUntil >= 0.0 && !_pendingLoad) {
-		auto*       player = RE::PlayerCharacter::GetSingleton();
-		auto*       model  = player ? player->Get3D(false) : nullptr;
-		const auto* head   = model ? model->GetObjectByName("NPC Head [Head]") : nullptr;
-		const auto  at     = head ? head->world.translate : RE::NiPoint3{};
-		_framingRebuilt   |= model != _framingModel || (head && at.GetDistance(_framingHeadAt) >= kFramingStillMove && _clock - _framingLoadedAt >= kFramingSettle);
-		_framingStillFor   = head && at.GetDistance(_framingHeadAt) < kFramingStillMove ? _framingStillFor + _clockStep : 0.0;
-		_framingHeadAt     = at;
-		const double since = _clock - _framingLoadedAt;
-		if (((_framingRebuilt || since >= kFramingNoRebuild) && since >= kFramingSettle && _framingStillFor >= kFramingStill) || _clock >= _framingHeldUntil) {
-			RaceCamera::GetSingleton()->HoldFraming(false);
-			_framingHeldUntil = -1.0;
-			if (!_pairedHeadAfterLoad.empty()) {
-				if (Prefs().pairPresetHead)
-					_headImport = std::move(_pairedHeadAfterLoad);
-				_pairedHeadAfterLoad.clear();
-			}
-		}
-	}
 	if (importHead && !_headImport && !_pendingLoad && _pairedHeadAfterLoad.empty())
 		_headImport.emplace();
 
@@ -1591,7 +1621,7 @@ void RacePresets::OnRaceMenuClose()
 	_importHeadAsk = false;
 	_pairedHeadAfterLoad.clear();
 	_searchActive     = false;
-	_framingHeldUntil = -1.0;
+	_framingElapsed = -1.0;
 
 	// Movie updates stop on close, so let the copies have their grace period and delete them on the game's thread
 	std::thread([] {
@@ -2071,18 +2101,14 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 	else if (a_entry.sex == 0)
 		npc->actorData.actorBaseFlags.reset(RE::ACTOR_BASE_DATA::Flag::kFemale);
 
-	// PlaceObjectAtMe's flag is forcePersist. Check how the reference came back and keep it disabled while RaceMenu dresses it
+	// PlaceObjectAtMe's flag is forcePersist. Keep the copy disabled while RaceMenu dresses it
 	a_copy.ref  = player->PlaceObjectAtMe(npc, false);
 	a_copy.hair = hair;
 	auto* actor = a_copy.ref ? a_copy.ref->As<RE::Actor>() : nullptr;
 	if (!actor)
 		return false;
 
-	const bool  disabled        = a_copy.ref->IsDisabled();
-	static bool loggedPlacement = false;
-	if (!std::exchange(loggedPlacement, true))
-		logger::info("Presets: portrait copy placed with forcePersist=false (disabled={}, 3D loaded={})", disabled, a_copy.ref->Is3DLoaded());
-	if (!disabled)
+	if (!a_copy.ref->IsDisabled())
 		a_copy.ref->Disable();
 
 	KeepBare(actor);
@@ -2199,8 +2225,8 @@ void RacePresets::StepPortraits()
 
 	// The clock moves by the frame, at most a little, so a pause in the game isn't counted against a copy
 	const auto now = std::chrono::steady_clock::now();
-	_clockStep = _clockAt != std::chrono::steady_clock::time_point{} ? (std::min)(std::chrono::duration<double>(now - _clockAt).count(), kClockStepMax) : 0.0;
-	_clock += _clockStep;
+	const double step = _clockAt != std::chrono::steady_clock::time_point{} ? (std::min)(std::chrono::duration<double>(now - _clockAt).count(), kClockStepMax) : 0.0;
+	_clock += step;
 	_clockAt = now;
 
 	if (std::exchange(_stopAsk, false) && _portraits.running) {
