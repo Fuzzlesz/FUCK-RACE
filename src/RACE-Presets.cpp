@@ -2504,22 +2504,31 @@ bool RacePresets::DrawSearchRow(bool a_focusSearch)
 	std::scoped_lock lock(_lock);
 
 	// Favourites on the left, the search, then filter and sort behind a button at the right edge, lit while it narrows the list
-	const float spacing   = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
-	const float right     = FUCK::GetCursorScreenPos().x + FUCK::GetContentRegionAvail().x;
-	const float estimate  = FUCK::CalcTextSize(ICON_FA_FILTER).x + FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x * 2.0f;
-	const float filterW   = _filterButtonWidth > 0.0f ? _filterButtonWidth : estimate;
+	const float  spacing     = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
+	const float  right       = FUCK::GetCursorScreenPos().x + FUCK::GetContentRegionAvail().x;
+	const ImVec2 filterLabel = FUCK::CalcTextSize(ICON_FA_FILTER);
+	const float  estimate    = filterLabel.x + FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x * 2.0f;
+	const float  filterW     = _filterButtonWidth > 0.0f ? _filterButtonWidth : estimate;
 	FUCK::BeginDisabled(a_focusSearch);
 	(void)FUCK::Checkbox("$RACE_PresetFavourites"_T, &_favouritesOnly, false, true);
 	FUCK::EndDisabled();
+
+	// The field uses the ImGui frame height, while the checkbox and button can be taller.
+	const float centreY      = (FUCK::GetItemRectMin().y + FUCK::GetItemRectMax().y) * 0.5f;
+	const float frameHeight  = FUCK::GetFrameHeight();
+	const float widgetScale  = FUCK::GetTextLineHeight() / 30.0f;
+	const float filterHeight = std::max(frameHeight, filterLabel.y + 14.0f * widgetScale);
 	FUCK::SameLine();
-	const float filterX      = std::max(FUCK::GetCursorScreenPos().x + spacing + 1.0f, right - filterW);
-	const float searchW      = filterX - FUCK::GetCursorScreenPos().x - spacing;
+	const float searchX      = FUCK::GetCursorScreenPos().x;
+	const float filterX      = std::max(searchX + spacing + 1.0f, right - filterW);
+	const float searchW      = filterX - searchX - spacing;
+	FUCK::SetCursorScreenPos(ImVec2(searchX, centreY - frameHeight * 0.5f));
 	bool        searchActive = false;
 	const bool  submitted    = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
 		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, a_focusSearch);
 	_searchActive = !_hosted && searchActive;
 	FUCK::SameLine();
-	FUCK::SetCursorScreenPos(ImVec2(filterX, FUCK::GetCursorScreenPos().y));
+	FUCK::SetCursorScreenPos(ImVec2(filterX, centreY - filterHeight * 0.5f));
 	FUCK::BeginDisabled(a_focusSearch);
 	const bool filtering = _filterSex >= 0 || !_filterRaces.empty();
 	const bool filterPressed = FUCK::Button(ICON_FA_FILTER, filtering);
