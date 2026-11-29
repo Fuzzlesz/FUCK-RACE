@@ -85,6 +85,7 @@ private:
 		bool                                  sexTried  = false;
 		bool                                  raceTried = false;
 		bool                                  waiting   = false;
+		bool                                  switched  = false;  // the race or sex was changed for it
 		std::chrono::steady_clock::time_point since;
 	};
 
@@ -108,6 +109,9 @@ private:
 		double                           enableAt = -1.0;     // when it's enabled once dressed, -1 not set yet
 		RE::NiPointer<RE::NiAVObject>    settledFace;
 		int                              rebuilds = 0;        // times its head came out as the player's and was built again
+		bool                             erin       = false;  // an ErinRace race, whose head ErinRace finishes after the game builds it
+		int                              erinSkin   = -1;     // ErinRace's complexion number its preset's skin is, -1 none to give
+		double                           skinSentAt = -1.0;   // when that was sent to ErinRace, on the portraits' clock, -1 not yet
 		// Each answer carries its job ID so an old callback can't write into a reused slot
 		std::atomic<std::uint64_t> dressed{ 0 };
 		std::atomic<std::uint64_t> drawn{ 0 };
@@ -129,6 +133,14 @@ private:
 		Switch      change;
 		bool        applied = false;
 		std::chrono::steady_clock::time_point waitingSince{};
+	};
+
+	// A load that switched race or sex, watched a moment after it lands, as a race's own default look can land on top of it
+	struct LoadGuard
+	{
+		std::string                           rel;
+		RE::BGSHeadPart*                      hair = nullptr;  // the preset's, which the player should still wear
+		std::chrono::steady_clock::time_point until;
 	};
 
 	// Khajiit, Argonian or the rest, for matching a host's cards to the player
@@ -172,6 +184,7 @@ private:
 	void ReadInFlight();
 
 	void StartPortraits(bool a_remake);
+	void KeepPortraitVersion();  // with the lock held
 	void StepPortraits();
 	void StepCopy(Copy& a_copy);                           // with the lock held
 	void FinishCopy(Copy& a_copy, const char* a_failure);  // with the lock held
@@ -195,16 +208,18 @@ private:
 	bool        Matches(const Entry& a_entry) const;
 	std::size_t CountMissingPortraits() const;
 
-	mutable std::mutex              _lock;     // the entries, and the asks below, shared between drawing and the movie update
+	mutable std::mutex              _lock;                        // the entries, and the asks below, shared between drawing and the movie update
 	std::vector<Entry>              _entries;
 	std::future<std::vector<Entry>> _openingScan;
 	std::set<std::string>           _favourites;
-	std::set<std::string>           _crashed;  // lower case rels whose portrait the game went down making
+	std::set<std::string>           _crashed;                     // lower case rels whose portrait the game went down making
+	std::optional<LoadGuard>        _loadGuard;
+	bool                            _portraitsRestamped = false;  // this start began a new portrait version, saved once portraits are made
 	std::string                     _selected;
 	std::string                     _search;
 	std::atomic<bool>               _searchActive{ false };
-	float                           _filterButtonWidth = 0.0f;
-	bool                            _favouritesOnly    = false;
+	float                           _filterButtonWidth  = 0.0f;
+	bool                            _favouritesOnly     = false;
 
 	// How the cards are shown: their size, their order in a folder, and who they're for
 	enum Sort : int

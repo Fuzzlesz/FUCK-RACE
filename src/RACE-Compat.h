@@ -12,6 +12,74 @@ namespace SKEE64Compat
 
 	inline bool IsPresent() { return g_present; }
 
+	// Prefix of SKEE's v3 NiTransform interface, through the one method we call. Keep the virtual slots in the order declared in
+	// RaceMenu's IPluginInterface.h
+	namespace detail
+	{
+		struct PluginInterface
+		{
+			virtual ~PluginInterface() = default;
+			virtual std::uint32_t GetVersion() = 0;
+			virtual void Revert() = 0;
+		};
+
+		struct InterfaceMap
+		{
+			virtual PluginInterface* QueryInterface(const char*) = 0;
+		};
+
+		struct TransformInterface : PluginInterface
+		{
+			virtual bool HasNodeTransformPosition(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool HasNodeTransformRotation(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool HasNodeTransformScale(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool HasNodeTransformScaleMode(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual void AddNodeTransformPosition(RE::TESObjectREFR*, bool, bool, const char*, const char*, void*) = 0;
+			virtual void AddNodeTransformRotation(RE::TESObjectREFR*, bool, bool, const char*, const char*, void*) = 0;
+			virtual void AddNodeTransformScale(RE::TESObjectREFR*, bool, bool, const char*, const char*, float) = 0;
+			virtual void AddNodeTransformScaleMode(RE::TESObjectREFR*, bool, bool, const char*, const char*, std::uint32_t) = 0;
+			virtual void GetNodeTransformPosition() = 0;  // slots only, never called, as they return structs by value
+			virtual void GetNodeTransformRotation() = 0;
+			virtual float GetNodeTransformScale(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual std::uint32_t GetNodeTransformScaleMode(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool RemoveNodeTransformPosition(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool RemoveNodeTransformRotation(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool RemoveNodeTransformScale(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool RemoveNodeTransformScaleMode(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual bool RemoveNodeTransform(RE::TESObjectREFR*, bool, bool, const char*, const char*) = 0;
+			virtual void RemoveAllReferenceTransforms(RE::TESObjectREFR*) = 0;
+		};
+
+		inline TransformInterface* Transforms()
+		{
+			static auto* transforms = []() -> TransformInterface* {
+				struct
+				{
+					InterfaceMap* interfaceMap = nullptr;
+				} exchange;
+				auto* messaging = SKSE::GetMessagingInterface();
+				if (!messaging || !messaging->Dispatch(0x9E3779B9, &exchange, sizeof(exchange), "skee") || !exchange.interfaceMap)
+					return nullptr;
+				auto* api = exchange.interfaceMap->QueryInterface("NiTransform");
+				return api && api->GetVersion() == 3 ? static_cast<TransformInterface*>(api) : nullptr;
+			}();
+			return transforms;
+		}
+	}
+
+	// Forgets an actor's node transforms: its scales, moves and turns from presets and sliders. RaceMenu's preset load forgets them too
+	// but leaves the skeleton as they made it, as NiOverride only resets a node it still has a transform for, so a preset without a head
+	// scale kept the last one's, e.g. an Erin's large head on a human. Forgotten before a race or sex switch, the skeleton that switch
+	// builds comes out plain, and the preset then lays on its own
+	inline bool ClearTransforms(RE::TESObjectREFR* a_ref)
+	{
+		auto* transforms = detail::Transforms();
+		if (!transforms || !a_ref)
+			return false;
+		transforms->RemoveAllReferenceTransforms(a_ref);
+		return true;
+	}
+
 	inline void OnModeChanged(int a_currentMode, int a_previousMode, RE::GFxValue& menuInstance)
 	{
 		bool isGamepad = (FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
@@ -83,4 +151,16 @@ namespace FittingRoomCompat
 	}
 
 	inline bool IsPresent() { return g_present; }
+}
+
+// ErinRace (MuErinRace.dll), which finishes an Erin's head after the game builds it: it registers the actor about half a second
+// later, then lays on its own tints and remakes its head parts' normal maps. A portrait drawn before then showed the race's baked
+// rounded nose and missed what its tints add, e.g. a stylised nose's tip.
+namespace ErinRaceCompat
+{
+	inline bool IsPresent()
+	{
+		static const bool present = GetModuleHandleW(L"MuErinRace.dll") != nullptr;
+		return present;
+	}
 }

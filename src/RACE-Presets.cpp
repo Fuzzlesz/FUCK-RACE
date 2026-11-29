@@ -42,7 +42,8 @@ namespace PresetJson
 
 	struct JslotActor
 	{
-		std::optional<std::uint32_t> hairColor;  // RGB
+		std::optional<std::uint32_t> hairColor;    // RGB
+		std::optional<std::string>   headTexture;  // its complexion's texture set, as "Plugin.esm|0E4DA0"
 	};
 
 	struct JslotMod
@@ -187,6 +188,9 @@ namespace
 	constexpr double kStepMax      = 5.0;
 	constexpr double kBuildMin     = 0.15;     // a moment for the head to settle once it's there
 	constexpr double kBuildMax     = 1.5;      // drawn as it is, should a texture never say it's loaded
+	constexpr double kBuildMinErin = 1.25;     // ErinRace's own pass on a head: registered 0.5 s after it's built, then its tints and maps
+	constexpr double kErinSkinAt   = 0.6;      // an Erin's skin given once ErinRace has registered it, which happens 0.5 s after its head
+	constexpr double kErinSkinWait = 0.6;      // then drawn this long after, once ErinRace has laid the skin on its head
 	constexpr double kRebuildGap   = 0.05;     // disabled this long before it's enabled again for a new head
 	constexpr int    kRebuildsMax  = 3;        // tries at its own head before it's given up on
 	constexpr double kClockStepMax = 0.1;      // the most a frame moves the portraits' clock, as the game stands still longer
@@ -195,6 +199,7 @@ namespace
 
 	// A change of race or sex rebuilds the character, which RaceMenu shows with its loading icon
 	constexpr double kSwitchMin = 0.25;
+	constexpr double kGuardFor  = 4.0;   // how long a load that switched race or sex is watched for another landing on top of it
 	constexpr double kSwitchMax = 6.0;
 
 	// The camera's framing held through a load, until the new head's built and posed
@@ -317,6 +322,15 @@ namespace
 	{
 		return std::format("{}\\portraits\\{}", ConfigDir(), fs::path(a_rel).replace_extension(".png").string());
 	}
+
+	// Raised whenever a change here or in FUCK's renderer changes how a portrait comes out, so those made before are made again. A
+	// portrait older than the version's first start counts as missing. That time is kept in presets.ini once portraits are first
+	// made on the new version, not before, so nothing's written for someone who never makes any, and a run cut short carries on
+	// where it stopped rather than starting over
+	constexpr int kPortraitVersion = 2;
+
+	// Portraits written before this, in file time, are made again. Read by the scan on its own thread
+	std::atomic<std::int64_t> g_portraitsStaleBefore{ 0 };
 
 	std::int64_t WriteTime(const fs::path& a_file)
 	{
@@ -450,6 +464,93 @@ namespace
 	{
 		const auto preset = ReadJslot(a_file);
 		return preset ? preset->actor.hairColor : std::nullopt;
+	}
+
+	// Whether an actor is of one of ErinRace's races, which ErinRace finishes the head of on its own after the game builds it
+	bool IsErinRace(RE::Actor* a_actor)
+	{
+		auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
+		auto* file = base && base->race ? base->race->GetFile(0) : nullptr;
+		return file && _stricmp(file->GetFilename().data(), "ErinRace.esm") == 0;
+	}
+
+	// ErinRace's complexion number for the skin a preset was made with, or -1 when it isn't an ErinRace skin. ErinRace keeps an Erin's
+	// skin per actor and lays it on the head itself, so a copy RaceMenu dresses gets the preset's complexion but registers with no skin
+	// of ErinRace's (-1), drawing the race's default face: on a stylised skin a rounded button of a nose where the preset has a point.
+	// Its skins are the race's complexion list in order, which is how ErinRace numbers them, e.g. ComplexionSet*13 is female 8
+	int ErinSkinFor(RE::Actor* a_actor, const fs::path& a_file)
+	{
+		const auto preset = ReadJslot(a_file);
+		auto*      base   = a_actor ? a_actor->GetActorBase() : nullptr;
+		auto*      race   = base ? base->race : nullptr;
+		if (!preset || !preset->actor.headTexture || !race)
+			return -1;
+		const auto& id  = *preset->actor.headTexture;
+		const auto  bar = id.rfind('|');
+		if (bar == std::string::npos || _stricmp(id.substr(0, bar).c_str(), "ErinRace.esm") != 0)
+			return -1;
+		RE::FormID local = 0;
+		if (std::from_chars(id.data() + bar + 1, id.data() + id.size(), local, 16).ec != std::errc{})
+			return -1;
+		auto* handler = RE::TESDataHandler::GetSingleton();
+		auto* set     = handler ? handler->LookupForm<RE::BGSTextureSet>(local, id.substr(0, bar)) : nullptr;
+		auto* assets  = race->faceRelatedData[base->IsFemale() ? RE::SEXES::kFemale : RE::SEXES::kMale];
+		if (!set || !assets || !assets->faceDetailsTextureSets)
+			return -1;
+		const auto& list = *assets->faceDetailsTextureSets;
+		for (std::uint32_t i = 0; i < list.size(); ++i) {
+			if (list[i] == set)
+				return static_cast<int>(i);
+		}
+		return -1;
+	}
+
+	// ErinRace's skin for an actor, then its update, which lays it on the head, as its own skin selector does
+	class ErinSkinSet : public RE::BSScript::IStackCallbackFunctor
+	{
+	public:
+		explicit ErinSkinSet(RE::ActorHandle a_actor) :
+			_actor(a_actor) {}
+
+		void operator()(RE::BSScript::Variable) override
+		{
+			auto  actor = _actor.get();
+			auto* vm    = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+			if (!actor || !vm)
+				return;
+			auto* args = RE::MakeFunctionArguments(actor.get());
+			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
+			vm->DispatchStaticCall("ErinRace", "UpdateSkin", args, none);
+		}
+		void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+
+	private:
+		RE::ActorHandle _actor;
+	};
+
+	bool SendErinSkin(RE::Actor* a_actor, int a_skin)
+	{
+		auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+		if (!vm || !a_actor)
+			return false;
+		auto* args = RE::MakeFunctionArguments(std::move(a_actor), std::move(a_skin));
+		RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> then(new ErinSkinSet(a_actor->GetHandle()));
+		return vm->DispatchStaticCall("ErinRace", "SetSkinByComplexionNumber", args, then);
+	}
+
+	// The hair a preset gives, by its head parts
+	RE::BGSHeadPart* HairOf(const fs::path& a_file)
+	{
+		const auto preset  = ReadJslot(a_file);
+		auto*      handler = RE::TESDataHandler::GetSingleton();
+		if (!preset || !handler)
+			return nullptr;
+		for (const auto& part : preset->headParts) {
+			auto* form = PartOf(part, handler);
+			if (form && form->type == RE::BGSHeadPart::HeadPartType::kHair)
+				return form;
+		}
+		return nullptr;
 	}
 
 	// A colour form set to a colour packed as RGB, opaque
@@ -904,9 +1005,12 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 
 	if (!a_switch.sexTried && a_body.sex >= 0 && base->IsFemale() != (a_body.sex == 1)) {
 		a_switch.sexTried = true;
+		// The last preset's transforms forgotten first, so the body the switch builds doesn't keep them. The load would drop them anyway
+		SKEE64Compat::ClearTransforms(player);
 		if (ChangeSex(a_movie, a_menuInstance, a_body.sex)) {
-			a_switch.waiting = true;
-			a_switch.since   = std::chrono::steady_clock::now();
+			a_switch.switched = true;
+			a_switch.waiting  = true;
+			a_switch.since    = std::chrono::steady_clock::now();
 			return SwitchResult::kWaiting;
 		}
 		logger::warn("Presets: couldn't switch to the preset's sex, keeping the current sex");
@@ -915,9 +1019,11 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 	if (!a_switch.raceTried && !a_body.races.empty()) {
 		a_switch.raceTried = true;
 		if (std::ranges::find(a_body.races, player->GetRace()) == a_body.races.end()) {
+			SKEE64Compat::ClearTransforms(player);
 			if (ChangeRace(a_movie, a_menuInstance, a_body.races)) {
-				a_switch.waiting = true;
-				a_switch.since   = std::chrono::steady_clock::now();
+				a_switch.switched = true;
+				a_switch.waiting  = true;
+				a_switch.since    = std::chrono::steady_clock::now();
 				return SwitchResult::kWaiting;
 			}
 			logger::warn("Presets: couldn't switch to a race for the preset, keeping the current race");
@@ -959,7 +1065,7 @@ std::vector<RacePresets::Entry> RacePresets::ScanFiles(const fs::path& a_portrai
 			entry.fileTime    = WriteTime(it->path());
 			entry.headTime    = entry.pairedHead.empty() ? 0 : WriteTime(entry.pairedHead);
 			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >=
-			                    (entry.pairedHead.empty() ? entry.fileTime : std::max(entry.fileTime, entry.headTime));
+			                    (std::max)({ entry.fileTime, entry.pairedHead.empty() ? 0 : entry.headTime, g_portraitsStaleBefore.load() });
 			found.push_back(std::move(entry));
 		}
 	}
@@ -1042,7 +1148,16 @@ void RacePresets::LoadFavourites()
 {
 	CSimpleIniA ini;
 	ini.SetUnicode();
-	if (ini.LoadFile(FavouritesPath().c_str()) < 0)
+	const bool loaded = ini.LoadFile(FavouritesPath().c_str()) >= 0;
+
+	// Portraits from an older version are made again: from now, the first time this version starts, else from when it first did
+	const auto stamp = ini.GetValue("Portraits", "StaleBefore", "0");
+	g_portraitsStaleBefore = std::strtoll(stamp ? stamp : "0", nullptr, 10);
+	if (ini.GetLongValue("Portraits", "Version", 0) < kPortraitVersion) {
+		g_portraitsStaleBefore = static_cast<std::int64_t>(fs::file_time_type::clock::now().time_since_epoch().count());
+		_portraitsRestamped    = true;
+	}
+	if (!loaded)
 		return;
 
 	CSimpleIniA::TNamesDepend keys;
@@ -1059,7 +1174,7 @@ void RacePresets::LoadFavourites()
 	_sort        = std::clamp(static_cast<int>(ini.GetLongValue("View", "Sort", kSortName)), static_cast<int>(kSortName), static_cast<int>(kSortSex));
 }
 
-// The whole file: favourites, portraits skipped after a crash, and how the cards are shown
+// The whole file: favourites, portraits skipped after a crash, how the cards are shown, and which portraits are out of date
 void RacePresets::SaveFavourites() const
 {
 	CSimpleIniA ini;
@@ -1072,6 +1187,8 @@ void RacePresets::SaveFavourites() const
 		ini.SetLongValue("View", "Columns", _cardColumns);
 	if (_sort != kSortName)
 		ini.SetLongValue("View", "Sort", _sort);
+	ini.SetLongValue("Portraits", "Version", kPortraitVersion);
+	ini.SetValue("Portraits", "StaleBefore", std::to_string(g_portraitsStaleBefore.load()).c_str());
 
 	std::error_code ec;
 	fs::create_directories(ConfigDir(), ec);
@@ -1491,8 +1608,14 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	bool                                               remake = false, importHead = false;
 	{
 		std::scoped_lock lock(_lock);
-		if (!_pendingLoad || !_pendingLoad->applied)
+		// A load asked while another is being applied is dropped, not held: held, it ran the moment the first finished, so the player
+		// ended up with the next preset over the one chosen, e.g. a stray ask during the long race and sex switch from a new character
+		if (!_pendingLoad || !_pendingLoad->applied) {
 			load = std::exchange(_loadAsk, std::nullopt);
+		} else if (_loadAsk) {
+			logger::info("Presets: ignored loading {} while {} is still loading", *_loadAsk, _pendingLoad->rel);
+			_loadAsk.reset();
+		}
 		save       = std::exchange(_saveAsk, std::nullopt);
 		remake     = std::exchange(_remakeAsk, false);
 		importHead = std::exchange(_importHeadAsk, false);
@@ -1526,6 +1649,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 			if (!_portraits.running) {
 				_portraits.startedAt = std::chrono::steady_clock::now();
 				_portraits.running = true;
+				KeepPortraitVersion();
 			}
 			if (const auto queued = std::ranges::find(_portraits.queue, *retry); queued != _portraits.queue.end())
 				std::rotate(queued, std::next(queued), _portraits.queue.end());
@@ -1553,6 +1677,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 
 	// The framing held from the ask until the new head's built, so the switch and the load show as one move of the camera
 	if (load) {
+		_loadGuard.reset();
 		_pairedHeadAfterLoad.clear();
 		_pendingLoad = PendingLoad{ *load, _raceSexSafe && Prefs().matchRaceSex ? BodyOf(*load) : Body{}, {} };
 		RaceCamera::GetSingleton()->HoldFraming(true);
@@ -1564,14 +1689,38 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		std::scoped_lock lock(_lock);
 		_holdCopiesUntil = _clock + kLoadHold;
 	}
+	// The preset loaded again, once, if something else's look landed on top of it just after
+	if (_loadGuard && !_pendingLoad) {
+		auto*       player = RE::PlayerCharacter::GetSingleton();
+		auto*       base   = player ? player->GetActorBase() : nullptr;
+		auto*       hair   = base ? base->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair) : nullptr;
+		const bool  ready  = CharacterReady(a_menuInstance, player);
+		if (std::chrono::steady_clock::now() >= _loadGuard->until) {
+			_loadGuard.reset();
+		} else if (ready && hair && hair != _loadGuard->hair) {
+			logger::info("Presets: another look landed on {} after its race or sex switch, loading it again", _loadGuard->rel);
+			_pendingLoad = PendingLoad{ _loadGuard->rel, Body{}, {} };
+			_loadGuard.reset();
+			std::scoped_lock lock(_lock);
+			_holdCopiesUntil = _clock + kLoadHold;
+		}
+	}
+
 	// Wait for copies to finish dressing and building before loading onto the player. Overlapping those steps crashed RaceMenu.
 	// A copy can still finish its off-screen render while the player loads
 	const bool copyBusy = std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step != Step::kIdle && a_copy.step != Step::kDraw; });
 	if (_pendingLoad && !copyBusy) {
 		const auto result = StepLoad(a_movie, a_menuInstance, *_pendingLoad);
 		if (result != SwitchResult::kWaiting) {
-			const auto rel = std::move(_pendingLoad->rel);
+			const bool switched = _pendingLoad->change.switched;
+			const auto rel      = std::move(_pendingLoad->rel);
 			_pendingLoad.reset();
+			if (result == SwitchResult::kReady && switched) {
+				// A race's own default look can land a moment after the switch, over the preset: ErinRace loads its default preset when
+				// the player first becomes an Erin, and it landed after ours. Watched by the hair, which a default preset brings its own of
+				if (auto* hair = HairOf(fs::path(kPresetsDir) / rel))
+					_loadGuard = LoadGuard{ rel, hair, std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(kGuardFor)) };
+			}
 
 			if (result == SwitchResult::kFailed) {
 				logger::warn("Presets: couldn't finish loading {}", rel);
@@ -1622,6 +1771,7 @@ void RacePresets::OnRaceMenuClose()
 	StopPortraits();
 
 	_pendingLoad.reset();
+	_loadGuard.reset();
 	_loadAsk.reset();
 	_headImport.reset();
 	_importHeadAsk = false;
@@ -2224,6 +2374,15 @@ void RacePresets::StartPortraits(bool a_remake)
 	_portraits.total   = _portraits.queue.size();
 	_portraits.startedAt = std::chrono::steady_clock::now();
 	_portraits.running = true;
+	KeepPortraitVersion();
+}
+
+// The portrait version's start written out the first time portraits are made on it, so a later start keeps those made since
+void RacePresets::KeepPortraitVersion()
+{
+	if (!std::exchange(_portraitsRestamped, false))
+		return;
+	SaveFavourites();
 }
 
 void RacePresets::FinishCopy(Copy& a_copy, const char* a_failure)
@@ -2298,8 +2457,11 @@ void RacePresets::StepCopy(Copy& a_copy)
 			if (++_lastJob == 0)
 				++_lastJob;
 			const auto job  = _lastJob;
-			a_copy.enableAt = -1.0;
-			a_copy.rebuilds = 0;
+			a_copy.enableAt   = -1.0;
+			a_copy.rebuilds   = 0;
+			a_copy.erin       = false;
+			a_copy.erinSkin   = -1;
+			a_copy.skinSentAt = -1.0;
 			a_copy.settledFace.reset();
 			a_copy.dressed  = PackPortraitResult(job, PortraitResult::kWaiting);
 			a_copy.drawn    = PackPortraitResult(job, PortraitResult::kWaiting);
@@ -2385,12 +2547,34 @@ void RacePresets::StepCopy(Copy& a_copy)
 					}
 				}
 				a_copy.settledFace = RE::NiPointer<RE::NiAVObject>{ face };
+				// The settling and texture waits below count from its own head, not from when it was enabled, as ErinRace's pass does
+				a_copy.since       = _clock;
+				// Its skin worked out once. Sent once too, as ErinRace laying it on can build the head again, which lands back here
+				if (!a_copy.erin && ErinRaceCompat::IsPresent() && IsErinRace(actor)) {
+					a_copy.erin = true;
+					if (const auto* entry = Find(a_copy.rel))
+						a_copy.erinSkin = ErinSkinFor(actor, fs::path(kPresetsDir) / entry->rel);
+				}
 				RE::NiUpdateData update{};
 				a_copy.ref->Get3D()->Update(update);
 				break;
 			}
 
-			if (waited < kBuildMin || (waited < kBuildMax && !TexturesReady(face)))
+			// An Erin's skin, given once ErinRace has registered it, as it registers a copy with none
+			if (a_copy.erinSkin >= 0 && a_copy.skinSentAt < 0.0 && waited >= kErinSkinAt) {
+				if (SendErinSkin(actor, a_copy.erinSkin))
+					a_copy.skinSentAt = _clock;
+				else
+					a_copy.erinSkin = -1;
+				break;
+			}
+
+			// ErinRace finishes an Erin's head on its own a moment after the game builds it, its textures loaded or not. Other races
+			// are drawn as soon as they're settled
+			double settle = a_copy.erin ? kBuildMinErin : kBuildMin;
+			if (a_copy.skinSentAt >= 0.0)
+				settle = (std::max)(settle, a_copy.skinSentAt - a_copy.since + kErinSkinWait);
+			if (waited < settle || (waited < (std::max)(kBuildMax, settle) && !TexturesReady(face)))
 				break;
 			const auto* entry = Find(a_copy.rel);
 			if (!entry) {
