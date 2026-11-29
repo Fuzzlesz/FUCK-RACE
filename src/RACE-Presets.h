@@ -194,7 +194,7 @@ private:
 	void StopPortraits();                                  // with the lock held
 
 	bool DrawSearchRow(bool a_focusSearch);
-	void DrawFilter(float a_top);  // the filter button's popup: sort, sex, and races, beside the panel from a_top down
+	void DrawFilter(float a_top);          // the filter button's popup: sort, sex, and races, beside the panel from a_top down
 	bool DrawCards(float a_height, bool a_focus);
 	void ApplyCard(const Entry& a_entry);  // with the lock held
 	void DrawFooter();
