@@ -124,6 +124,7 @@ private:
 
 	bool _faceWanted    = false;
 	bool _faceFramed    = false;
+	bool _framingEyes   = false;
 	bool _faceWasFramed = false;  // body framing as it was before the head was
 	bool _framingHeld   = false;
 

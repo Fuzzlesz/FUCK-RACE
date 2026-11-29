@@ -461,7 +461,7 @@ void RaceCamera::HoldFraming(bool a_held)
 
 void RaceCamera::ApplyFaceFraming()
 {
-	if (_faceWanted == _faceFramed || !FUCK::IsCameraSessionActive(this))
+	if ((!_faceWanted && !_faceFramed) || !FUCK::IsCameraSessionActive(this))
 		return;
 
 	FUCK::CameraScreenRect rect;
@@ -472,13 +472,24 @@ void RaceCamera::ApplyFaceFraming()
 	// race or sex don't show, and the head's followed as it changes. Kept at the view RaceMenu had, so opening the tab doesn't move the
 	// camera. The framing it had is put back after
 	if (_faceWanted) {
-		_faceWasFramed = FUCK::IsCameraBodyFramed(this);
-		FUCK::SetCameraFramingKeepsView(this, true);
-		// Round the eyes, the middle of the head whatever its height, as the head bone sits at its base and a tall head ran off the top.
-		// The head bone if a skeleton lacks the eyes'
-		auto        model = RE::PlayerCharacter::GetSingleton()->Get3D(false);
-		const char* part  = model && model->GetObjectByName("NPCEyeBone") ? "NPCEyeBone" : "NPC Head [Head]";
-		FUCK::SetCameraPartFraming(this, part, FACE_SIZE);
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* model  = player ? player->Get3D(false) : nullptr;
+		if (!model)
+			return;
+		const bool eyes = model->GetObjectByName("NPCEyeBone") != nullptr;
+		if (!eyes && !model->GetObjectByName("NPC Head [Head]"))
+			return;
+		if (_faceFramed && (_framingHeld || eyes == _framingEyes))
+			return;
+
+		if (!_faceFramed) {
+			_faceWasFramed = FUCK::IsCameraBodyFramed(this);
+			FUCK::SetCameraFramingKeepsView(this, true);
+		}
+		_framingEyes = eyes;
+		FUCK::SetCameraPartFraming(this, eyes ? "NPCEyeBone" : "NPC Head [Head]", FACE_SIZE);
+		if (_faceFramed)
+			return;
 		FUCK::SetCameraBodyFraming(this, true, rect);
 	} else {
 		FUCK::SetCameraFramingKeepsView(this, true);
