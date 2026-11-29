@@ -2554,20 +2554,21 @@ bool RacePresets::DrawSearchRow(bool a_focusSearch)
 
 	// The field uses the ImGui frame height, while the checkbox and button can be taller.
 	const float centreY      = (FUCK::GetItemRectMin().y + FUCK::GetItemRectMax().y) * 0.5f;
-	const float frameHeight  = FUCK::GetFrameHeight();
 	const float widgetScale  = FUCK::GetTextLineHeight() / 30.0f;
-	const float filterHeight = std::max(frameHeight, filterLabel.y + 14.0f * widgetScale);
+	const ImVec2 fieldPad{ FUCK::GetStyleVarVec(ImGuiStyleVar_FramePadding).x, 7.0f * widgetScale };
+	FUCK::PushStyleVar(ImGuiStyleVar_FramePadding, fieldPad);
+	const float filterHeight = FUCK::GetFrameHeight();
 	FUCK::SameLine();
 	const float searchX      = FUCK::GetCursorScreenPos().x;
 	const float filterX      = std::max(searchX + spacing + 1.0f, right - filterW);
 	const float searchW      = filterX - searchX - spacing;
-	FUCK::SetCursorScreenPos(ImVec2(searchX, centreY - frameHeight * 0.5f));
+	FUCK::SetCursorScreenPos(ImVec2(searchX, std::floor(centreY - filterHeight * 0.5f)));
 	bool        searchActive = false;
 	const bool  submitted    = RaceWidget::SearchBox("##RACE_PresetSearch", &_search, searchW, "$RACE_PresetSearchTip"_T,
 		ImGuiInputTextFlags_EnterReturnsTrue, &searchActive, a_focusSearch);
 	_searchActive = !_hosted && searchActive;
 	FUCK::SameLine();
-	FUCK::SetCursorScreenPos(ImVec2(filterX, centreY - filterHeight * 0.5f));
+	FUCK::SetCursorScreenPos(ImVec2(filterX, std::floor(centreY - filterHeight * 0.5f)));
 	FUCK::BeginDisabled(a_focusSearch);
 	const bool filtering = _filterSex >= 0 || !_filterRaces.empty();
 	const bool filterPressed = FUCK::Button(ICON_FA_FILTER, filtering);
@@ -2576,6 +2577,7 @@ bool RacePresets::DrawSearchRow(bool a_focusSearch)
 	else if (filterPressed)
 		FUCK::OpenPopup("##RACE_PresetFilter");
 	const ImVec2 filterMin = FUCK::GetItemRectMin();
+	FUCK::PopStyleVar();
 	_filterButtonWidth    = FUCK::GetItemRectMax().x - filterMin.x;
 	if (FUCK::IsItemHovered())
 		FUCK::SetTooltip("$RACE_PresetFilterTip"_T);
@@ -3175,6 +3177,9 @@ void RacePresets::DrawFooter()
 		_renameFrom.reset();
 	const char* saveLabel = _renameFrom ? "$RACE_PresetRenameButton"_T : "$RACE_PresetSave"_T;
 	const float saveW     = buttonW(saveLabel) + spacing;
+	const float saveTop   = std::floor(FUCK::GetCursorScreenPos().y);
+	FUCK::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pad.x, 7.0f * FUCK::GetTextLineHeight() / 30.0f));
+	FUCK::SetCursorScreenPos(ImVec2(FUCK::GetCursorScreenPos().x, saveTop));
 	FUCK::BeginGroup();
 	if (std::exchange(_focusSaveField, false))
 		FUCK::SetKeyboardFocusHere();
@@ -3198,6 +3203,7 @@ void RacePresets::DrawFooter()
 	}
 	FUCK::EndGroup();
 	FUCK::SameLine();
+	FUCK::SetCursorScreenPos(ImVec2(FUCK::GetCursorScreenPos().x, saveTop));
 	const bool nameOk = ValidPresetName(_saveName);
 	FUCK::BeginDisabled(!nameOk);
 	if ((FUCK::Button(saveLabel) || entered) && nameOk) {
@@ -3209,6 +3215,7 @@ void RacePresets::DrawFooter()
 			_saveAsk = _saveName;
 		}
 	}
+	FUCK::PopStyleVar();
 	const float saveRight = FUCK::GetItemRectMax().x;
 	FUCK::EndDisabled();
 
@@ -3255,25 +3262,33 @@ void RacePresets::DrawFooter()
 		const bool clicked = PanelKeys::DrawShortcutButton(label, key);
 		return clicked || (shortcuts && (!padInput || PanelKeys::HasPanelPadFocus()) && FUCK::IsKeyPressed(padInput ? key.gamepadEvent : key.keyboardEvent, false));
 	};
-	const auto placeAction = [&](float a_textWidth, const PanelKeys::Shortcut& a_key) {
-		ImVec2 iconSize{};
-		FUCK::GetIconForKey(padInput ? a_key.gamepad : a_key.keyboard, &iconSize);
-		const float width = a_textWidth + iconSize.x + FUCK::Scale(32.0f);
-		if (FUCK::GetItemRectMax().x + spacing + width <= lineX + lineW) {
-			FUCK::SameLine();
-		} else {
-			FUCK::Dummy(ImVec2(0.0f, 0.0f));
-			FUCK::SameLine(0.0f, 0.0f);
-		}
-	};
-
 	// The icon button adds a row gap of its own at the start of a line. Keep the same gap as the row above.
 	FUCK::Dummy(ImVec2(0.0f, 0.0f));
 	FUCK::SameLine(0.0f, 0.0f);
 	drawApply();
 
 	const char* randomLabel = "$RACE_PartsRandom"_T;
-	placeAction(FUCK::CalcTextSize(randomLabel).x, PanelKeys::kRandom);
+	const char* importLabel = "$RACE_PresetImportHead"_T;
+	const char* remake = "$RACE_PortraitsRemake"_T;
+	const char* stop = "$RACE_PortraitsStop"_T;
+	const auto iconWidth = [&](const PanelKeys::Shortcut& key) {
+		ImVec2 size{};
+		FUCK::GetIconForKey(padInput ? key.gamepad : key.keyboard, &size);
+		return size.x;
+	};
+	const float overhead = std::max(0.0f, FUCK::GetItemRectSize().x - iconWidth(PanelKeys::kAccept) - FUCK::CalcTextSize("$RACE_PresetApply"_T).x);
+	const float natural = iconWidth(PanelKeys::kRandom) + iconWidth(PanelKeys::kImportHead) + iconWidth(PanelKeys::kRemakePortraits) +
+		FUCK::CalcTextSize(randomLabel).x + FUCK::CalcTextSize(importLabel).x +
+		std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x) + 3.0f * overhead;
+	const float available = lineX + lineW - FUCK::GetItemRectMax().x;
+	const float gap = std::clamp((available - natural - 4.0f) / 3.0f, 0.0f, spacing);
+	const float scale = std::clamp((available - 3.0f * gap - 4.0f) / std::max(natural, 1.0f), 0.01f, 1.0f);
+	if (scale < 1.0f) {
+		const auto inner = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing);
+		FUCK::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(inner.x * scale, inner.y));
+		FUCK::PushFont(nullptr, FUCK::GetTextLineHeight() * scale);
+	}
+	FUCK::SameLine(0.0f, gap);
 	if (drawAction(randomLabel, PanelKeys::kRandom)) {
 		std::vector<const Entry*> choices;
 		for (const auto& entry : _entries) {
@@ -3289,15 +3304,11 @@ void RacePresets::DrawFooter()
 	}
 
 
-	const char* importLabel = "$RACE_PresetImportHead"_T;
-	placeAction(FUCK::CalcTextSize(importLabel).x, PanelKeys::kImportHead);
+	FUCK::SameLine(0.0f, gap);
 	if (drawAction(importLabel, PanelKeys::kImportHead))
 		_importHeadAsk = true;
 
-	// Use the longer label for wrapping, and keep the same focus ID when it changes.
-	const char* remake = "$RACE_PortraitsRemake"_T;
-	const char* stop   = "$RACE_PortraitsStop"_T;
-	placeAction(std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x), PanelKeys::kRemakePortraits);
+	FUCK::SameLine(0.0f, gap);
 	const std::string portraitsLabel = std::string(making ? stop : remake) + "###RACE_RemakePortraits";
 	FUCK::BeginDisabled(_entries.empty());
 	if (drawAction(portraitsLabel.c_str(), PanelKeys::kRemakePortraits) && !_entries.empty()) {
@@ -3307,6 +3318,10 @@ void RacePresets::DrawFooter()
 			_remakeAsk = true;
 	}
 	FUCK::EndDisabled();
+	if (scale < 1.0f) {
+		FUCK::PopFont();
+		FUCK::PopStyleVar();
+	}
 }
 
 // For other mods, found by name in this DLL, as Menu Studio's are: Fitting Room draws the presets panel in its RaceMenu presets tab
