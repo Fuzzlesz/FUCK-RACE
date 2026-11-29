@@ -367,11 +367,7 @@ namespace
 			return false;
 		if (text.starts_with("\xEF\xBB\xBF"))
 			text.erase(0, 3);
-		if (const auto error = glz::read_jsonc(a_data, text)) {
-			logger::warn("Part picker: couldn't read {}: {}", a_path, glz::format_error(error, text));
-			return false;
-		}
-		return true;
+		return !glz::read_jsonc(a_data, text);
 	}
 
 	RE::BGSHeadPart* TaggedPart(RE::TESDataHandler& a_data, const std::string& a_identifier)
@@ -461,8 +457,6 @@ namespace
 					}
 				}
 			}
-			logger::info("Part picker: loaded tag files with {} form assignments and {} plugin/EditorID assignments",
-				result.assignments.size(), result.editorIDs.size());
 			return result;
 		}();
 		return files;
@@ -524,29 +518,6 @@ namespace
 		while (!a_name.empty() && std::isspace(static_cast<unsigned char>(a_name.back())))
 			a_name.pop_back();
 		return a_name;
-	}
-
-	// What the game has for a slider the picker couldn't list, for the log
-	std::string DescribeSlider(RE::RaceSexMenu* a_menu, double a_sliderID)
-	{
-		auto* player = RE::PlayerCharacter::GetSingleton();
-		auto* npc    = player ? player->GetActorBase() : nullptr;
-		if (!a_menu || !npc || a_sliderID < 0.0)
-			return "no menu";
-
-		auto*       data       = MenuData(a_menu);
-		auto*       sliderData = reinterpret_cast<RE::BSTArray<RaceSliders>*>(data + kSliderDataAt);
-		const auto  raceIndex  = *reinterpret_cast<const std::uint32_t*>(data + kRaceIndexAt);
-		const auto  sliderID   = static_cast<std::uint32_t>(a_sliderID);
-		const auto& races      = sliderData[npc->IsFemale() ? 1 : 0];
-		if (races.size() > kSaneListLength || raceIndex >= races.size())
-			return std::format("race {} of {}", raceIndex, races.size());
-		const auto& sliders = races[raceIndex].sliders;
-		if (sliders.size() > kSaneListLength || sliderID >= sliders.size())
-			return std::format("slider {} of {}", sliderID, sliders.size());
-		const auto& slider = sliders[sliderID];
-		return std::format("game slider '{}' type {} index {} callback '{}' range {}-{} step {}", slider.name ? slider.name : "", slider.type, slider.index,
-			std::string_view(slider.callback, strnlen(slider.callback, sizeof(slider.callback))), slider.min, slider.max, slider.interval);
 	}
 
 	// One with a colour opens RaceMenu's colour field from the same press, so the picker leaves it be
@@ -722,7 +693,6 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 		a_menuInstance.SetMember("updateBottomBar", wrapped);
 		a_menuInstance.Invoke("updateBottomBar", nullptr, nullptr, 0);
 	}
-	logger::info("Part picker: this RaceMenu has no parts panel, so RaceMenu Enhancer's picks parts");
 }
 
 void RacePartPicker::AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
@@ -836,12 +806,8 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 	const bool haveParts = getParts(entry) ||
 		(a_movie->GetVariable(&charGen, "_global.skse.plugins.CharGen") && charGen.IsObject() && getParts(charGen));
 	if (!list && !ours) {
-		if (!haveParts) {
-			RE::GFxValue text;
-			logger::info("Part picker: can't list '{}' (slider {}, callback '{}'): {}", entry.GetMember("text", &text) && text.IsString() ? text.GetString() : "",
-				a_sliderID, callback.GetString(), DescribeSlider(a_menu, a_sliderID));
+		if (!haveParts)
 			return false;
-		}
 		for (std::uint32_t i = 0; i < partList.GetArraySize(); ++i) {
 			RE::GFxValue item, index, name, source;
 			if (!partList.GetElement(i, &item) || !item.IsObject() || !item.GetMember("index", &index) || !index.IsNumber())
@@ -1011,11 +977,6 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 			LoadFavourites();
 		_openedAt         = FUCK::GetTime();
 		_open             = true;
-		const auto tagged       = std::ranges::count_if(_parts, [](const Part& a_part) { return !a_part.tags.empty(); });
-		auto       copies       = _parts | std::views::filter([](const Part& a_part) { return a_part.editorID.ends_with(kUnisexySuffix); });
-		const auto taggedCopies = std::ranges::count_if(copies, [](const Part& a_part) { return !a_part.tags.empty(); });
-		logger::info("Part picker: {} parts ({} tagged, {} of {} Unisexy copies tagged) and {} tags for '{}'",
-			_parts.size(), tagged, taggedCopies, std::ranges::distance(copies), _tags.size(), _title);
 	}
 
 	// Out of the way, as RaceMenu's own panels put them, so the list doesn't show through and its tabs can't be stepped beneath
