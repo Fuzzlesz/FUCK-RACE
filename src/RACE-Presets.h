@@ -115,6 +115,7 @@ private:
 
 	struct Portraits
 	{
+		std::chrono::steady_clock::time_point startedAt{};
 		bool                     running = false;
 		std::vector<std::string> queue;  // rels still to do
 		std::size_t              total   = 0;
@@ -127,6 +128,7 @@ private:
 		Body        body;
 		Switch      change;
 		bool        applied = false;
+		std::chrono::steady_clock::time_point waitingSince{};
 	};
 
 	// Khajiit, Argonian or the rest, for matching a host's cards to the player
@@ -171,11 +173,12 @@ private:
 
 	void StartPortraits(bool a_remake);
 	void StepPortraits();
-	void StepCopy(Copy& a_copy);                 // with the lock held
-	void FinishCopy(Copy& a_copy, bool a_made);  // with the lock held
+	void StepCopy(Copy& a_copy);                           // with the lock held
+	void FinishCopy(Copy& a_copy, const char* a_failure);  // with the lock held
 	bool PlaceCopy(Copy& a_copy, const Entry& a_entry);
 	void RemoveCopy(Copy& a_copy);
-	void StopPortraits();                        // with the lock held
+	void FinishPortraits(bool a_cancelled);                // with the lock held
+	void StopPortraits();                                  // with the lock held
 
 	bool DrawSearchRow(bool a_focusSearch);
 	void DrawFilter(float a_top);  // the filter button's popup: sort, sex, and races, beside the panel from a_top down

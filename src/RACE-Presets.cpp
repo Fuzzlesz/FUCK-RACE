@@ -877,7 +877,7 @@ RacePresets::Body RacePresets::BodyOf(const std::string& a_rel)
 RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch)
 {
 	// Give each switch at least 250 ms. Wait for the requested race and sex, a skinned head, and RaceMenu's loading flags to clear.
-	// After 6 s, a settled character can still take the preset. Leave a rebuild in progress alone. StepLoad reloads the sliders itself
+	// After 6 s, a settled character can still take the preset. Leave a rebuild in progress alone. RaceMenu reloads the sliders after the loadedPreset event
 	auto* player = RE::PlayerCharacter::GetSingleton();
 	auto* base   = player ? player->GetActorBase() : nullptr;
 	const bool busy = !CharacterReady(a_menuInstance, player);
@@ -1510,24 +1510,30 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		scan = true;
 	}
 
-	// A portrait skipped after a crash, tried again by hand: next, alone if nothing else is being made
+	// Prioritise the requested card within an existing run. A copy already in flight owns its job.
 	if (retry) {
 		std::scoped_lock lock(_lock);
-		_crashed.erase(Lower(*retry));
-		SaveFavourites();
-		if (auto* entry = Find(*retry)) {
+		auto* entry = Find(*retry);
+		const bool active = std::ranges::any_of(_copies, [&](const Copy& copy) {
+			return copy.step != Step::kIdle && copy.rel == *retry;
+		});
+		if (entry && !entry->damaged && !active) {
+			if (_crashed.erase(Lower(*retry)))
+				SaveFavourites();
+			entry->crashed = false;
 			if (_openingScan.valid())
 				_scanAsk = true;
-			entry->crashed        = false;
-			entry->portraitFailed = false;
-			entry->hasPortrait    = false;
+			if (!_portraits.running) {
+				_portraits.startedAt = std::chrono::steady_clock::now();
+				_portraits.running = true;
+			}
+			if (const auto queued = std::ranges::find(_portraits.queue, *retry); queued != _portraits.queue.end())
+				std::rotate(queued, std::next(queued), _portraits.queue.end());
+			else {
+				_portraits.queue.push_back(*retry);
+				++_portraits.total;
+			}
 		}
-		if (!_portraits.running) {
-			_portraits         = {};
-			_portraits.running = true;
-		}
-		_portraits.queue.push_back(*retry);  // done from the back, so next
-		++_portraits.total;
 	}
 
 	// From a card's right-click menu. The list's read again after either, the copy chosen
@@ -1644,8 +1650,11 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 	{
 		std::scoped_lock lock(_lock);
 		for (const auto& entry : _entries) {
-			if (!entry.read && static_cast<int>(todo.size()) < a_count)
+			if (!entry.read) {
 				todo.push_back(entry.rel);
+				if (static_cast<int>(todo.size()) >= a_count)
+					break;
+			}
 		}
 	}
 
@@ -1736,29 +1745,38 @@ RacePresets::SwitchResult RacePresets::StepLoad(RE::GFxMovieView* a_movie, RE::G
 
 		RE::GFxValue data;
 		a_movie->CreateObject(&data);
+		RE::GFxValue interval;
+		if (a_menuInstance.GetMember("_reloadInterval", &interval) && interval.IsNumber()) {
+			if (a_load.waitingSince == std::chrono::steady_clock::time_point{})
+				a_load.waitingSince = std::chrono::steady_clock::now();
+			return Since(a_load.waitingSince) < kSwitchMax ? SwitchResult::kWaiting : SwitchResult::kFailed;
+		}
 		if (!CallCharGen(a_movie, "LoadPreset", path, &data))
 			return SwitchResult::kFailed;
 
-		RE::GFxValue vertexEditor;
-		if (a_menuInstance.GetMember("vertexEditor", &vertexEditor) && (vertexEditor.IsObject() || vertexEditor.IsDisplayObject()))
-			vertexEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
+		// RaceMenu's file picker dispatches this event after CharGen succeeds. Its listener reloads the
+		// sliders on the movie's timer and passes the preset name and hair colour through the normal UI path.
+		RE::GFxValue editor, event, name, type;
+		a_movie->CreateObject(&event);
+		a_movie->CreateString(&name, fs::path(a_load.rel).filename().string().c_str());
+		a_movie->CreateString(&type, "loadedPreset");
+		event.SetMember("type", type);
+		event.SetMember("name", name);
+		event.SetMember("success", RE::GFxValue(true));
+		event.SetMember("data", data);
+		if (!a_menuInstance.GetMember("presetEditor", &editor) || !editor.Invoke("dispatchEvent", nullptr, &event, 1))
+			return SwitchResult::kFailed;
 
 		a_load.applied = true;
 		a_load.change.since = std::chrono::steady_clock::now();
+		return SwitchResult::kWaiting;
 	}
 
-	// Loading the preset can itself start a rebuild. Let the movie advance before retrying the slider reload.
-	if (!CharacterReady(a_menuInstance, RE::PlayerCharacter::GetSingleton()))
+	RE::GFxValue interval;
+	if ((a_menuInstance.GetMember("_reloadInterval", &interval) && interval.IsNumber()) ||
+		!CharacterReady(a_menuInstance, RE::PlayerCharacter::GetSingleton()))
 		return Since(a_load.change.since) < kSwitchMax ? SwitchResult::kWaiting : SwitchResult::kFailed;
-
-	// ReloadSliders rebuilds the model and can restore the race's colours. Apply the preset's look afterwards, then queue
-	// RSM_RequestTintSave and RSM_RequestTintLoad to refresh the makeup list and face tint
-	RE::GFxValue charGen;
-	if (!GetCharGen(a_movie, charGen) || !charGen.Invoke("ReloadSliders", nullptr, nullptr, 0))
-		return SwitchResult::kFailed;
 	ApplyLook(path);
-	SendModEvent("RSM_RequestTintSave");
-	SendModEvent("RSM_RequestTintLoad");
 	return SwitchResult::kReady;
 }
 
@@ -2040,10 +2058,7 @@ namespace
 		auto* bare = BareSkin();
 		if (!npc || !bare)
 			return;
-		if (npc->skin != bare) {
-			logger::info("Presets: a portrait copy was given the skin {:08X}, put back to none", npc->skin ? npc->skin->GetFormID() : 0u);
-			npc->skin = bare;
-		}
+		npc->skin = bare;
 		npc->defaultOutfit = nullptr;
 		npc->sleepOutfit   = nullptr;
 	}
@@ -2132,11 +2147,20 @@ void RacePresets::RemoveCopy(Copy& a_copy)
 	a_copy.drawn   = 0;
 }
 
+void RacePresets::FinishPortraits(bool a_cancelled)
+{
+	if (_portraits.running) {
+		const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - _portraits.startedAt).count();
+		logger::info("Presets: portrait generation {} after {:.2f} s ({} requested)", a_cancelled ? "cancelled" : "finished", elapsed, _portraits.total);
+	}
+	_portraits = {};
+}
+
 void RacePresets::StopPortraits()
 {
 	for (auto& copy : _copies)
 		RemoveCopy(copy);
-	_portraits = {};
+	FinishPortraits(true);
 	WriteInFlight();
 }
 
@@ -2170,7 +2194,7 @@ void RacePresets::ReadInFlight()
 			line.pop_back();
 		if (!line.empty()) {
 			_crashed.insert(Lower(line));
-			logger::warn("Presets: the game went down while making the portrait for {}, so portraits skip it", line);
+			logger::warn("Presets: portrait unfinished at last shutdown: {}; skipping until retried", line);
 			any = true;
 		}
 	}
@@ -2198,21 +2222,25 @@ void RacePresets::StartPortraits(bool a_remake)
 	// Done from the end, so the list fills in from the top
 	std::ranges::reverse(_portraits.queue);
 	_portraits.total   = _portraits.queue.size();
+	_portraits.startedAt = std::chrono::steady_clock::now();
 	_portraits.running = true;
 }
 
-void RacePresets::FinishCopy(Copy& a_copy, bool a_made)
+void RacePresets::FinishCopy(Copy& a_copy, const char* a_failure)
 {
+	const bool made = !a_failure;
 	if (auto* entry = Find(a_copy.rel)) {
 		if (_openingScan.valid())
 			_scanAsk = true;
-		entry->hasPortrait    = a_made;
-		entry->portraitFailed = !a_made;
-		entry->image.Reset();
-		entry->imageAsked = false;
+		entry->portraitFailed = !made;
+		if (made) {
+			entry->hasPortrait = true;
+			entry->image.Reset();
+			entry->imageAsked = false;
+		}
 	}
-	if (!a_made)
-		logger::warn("Presets: couldn't make a portrait for {} (stuck {})", a_copy.rel, static_cast<int>(a_copy.step));
+	if (a_failure)
+		logger::warn("Presets: couldn't make a portrait for {} ({})", a_copy.rel, a_failure);
 	RemoveCopy(a_copy);
 	WriteInFlight();
 }
@@ -2240,7 +2268,7 @@ void RacePresets::StepPortraits()
 		StepCopy(copy);
 
 	if (_portraits.queue.empty() && std::ranges::all_of(_copies, [](const Copy& a_copy) { return a_copy.step == Step::kIdle; }))
-		_portraits = {};
+		FinishPortraits(false);
 }
 
 void RacePresets::StepCopy(Copy& a_copy)
@@ -2250,7 +2278,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 		a_copy.since = _clock;
 	};
 	if (a_copy.step != Step::kIdle && _clock - a_copy.since > kStepMax) {
-		FinishCopy(a_copy, false);
+		FinishCopy(a_copy, a_copy.step == Step::kDress ? "dress timeout" : a_copy.step == Step::kBuild ? "head build timeout" : "render timeout");
 		return;
 	}
 
@@ -2259,6 +2287,10 @@ void RacePresets::StepCopy(Copy& a_copy)
 		{
 			// The load request is still in _loadAsk when StepPortraits runs. Let active copies finish without starting another
 			if (_portraits.queue.empty() || _loadAsk || _pendingLoad || _clock < _holdCopiesUntil)
+				break;
+			// RaceMenu and FaceGen can still be dressing or building another copy.
+			// Once its own face is present, its settling, texture wait and render can overlap the next copy.
+			if (std::ranges::any_of(_copies, [](const Copy& copy) { return copy.step == Step::kDress || (copy.step == Step::kBuild && !copy.settledFace); }))
 				break;
 			a_copy.rel = _portraits.queue.back();
 			_portraits.queue.pop_back();
@@ -2279,13 +2311,13 @@ void RacePresets::StepCopy(Copy& a_copy)
 			if (entry && !entry->read && entry->races.empty() && entry->sex < 0)
 				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex);
 			if (!entry || !PlaceCopy(a_copy, *entry)) {
-				FinishCopy(a_copy, false);
+				FinishCopy(a_copy, entry ? "could not place copy" : "preset missing");
 				break;
 			}
 
 			// The face only, as overlays, body morphs, and transforms aren't in a portrait, and each queues more work on the copy
 			if (!LoadOnto(a_copy.ref->As<RE::Actor>(), a_copy.rel, a_copy.hair, kApplyFace, job))
-				FinishCopy(a_copy, false);
+				FinishCopy(a_copy, "could not start preset load");
 			break;
 		}
 	case Step::kDress:
@@ -2294,7 +2326,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 			if (dressed == PortraitResult::kWaiting)
 				break;
 			if (dressed == PortraitResult::kFailed) {
-				FinishCopy(a_copy, false);
+				FinishCopy(a_copy, "preset load failed");
 				break;
 			}
 
@@ -2313,32 +2345,31 @@ void RacePresets::StepCopy(Copy& a_copy)
 		{
 			// Wait for the face first. Its textures are checked below, up to kBuildMax
 			auto*        face   = FaceOf(a_copy.ref.get());
-			const auto*  entry  = Find(a_copy.rel);
 			const double waited = _clock - a_copy.since;
 			auto*        actor  = a_copy.ref->As<RE::Actor>();
-			if (!face || waited < kBuildMin)
+			if (!face)
 				break;
-			if (!entry) {
-				FinishCopy(a_copy, false);
-				break;
-			}
 
 			// If the first build wears the player's head, disable the copy and let kDress enable it again after kRebuildGap.
-			// Give later builds up to kBuildMax to produce the copy's own head
+			// Give each build up to kBuildMax to produce the copy's own head
 			if (!HeadIsOwn(actor, face)) {
-				if (a_copy.rebuilds > 0 && waited < kBuildMax)
+				if (waited < kBuildMax)
+					break;
+				// A replaced face may need rebuilding while another copy owns FaceGen.
+				if (std::ranges::any_of(_copies, [&](const Copy& other) {
+						return &other != &a_copy && (other.step == Step::kDress || (other.step == Step::kBuild && !other.settledFace));
+					}) && a_copy.settledFace)
 					break;
 				if (++a_copy.rebuilds > kRebuildsMax) {
-					FinishCopy(a_copy, false);
+					FinishCopy(a_copy, "head did not match copy");
 					break;
 				}
+				a_copy.settledFace.reset();
 				a_copy.ref->Disable();
 				a_copy.enableAt = _clock + kRebuildGap;
 				next(Step::kDress);
 				break;
 			}
-			if (waited < kBuildMax && !TexturesReady(face))
-				break;
 
 			if (a_copy.settledFace.get() != face) {
 				if (auto* anim = actor->GetFaceGenAnimationData()) {
@@ -2356,6 +2387,14 @@ void RacePresets::StepCopy(Copy& a_copy)
 				a_copy.settledFace = RE::NiPointer<RE::NiAVObject>{ face };
 				RE::NiUpdateData update{};
 				a_copy.ref->Get3D()->Update(update);
+				break;
+			}
+
+			if (waited < kBuildMin || (waited < kBuildMax && !TexturesReady(face)))
+				break;
+			const auto* entry = Find(a_copy.rel);
+			if (!entry) {
+				FinishCopy(a_copy, "preset missing");
 				break;
 			}
 
@@ -2388,7 +2427,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 				RacePresets::GetSingleton()->OnDrawn(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(a_job)), a_ok);
 			};
 			if (!FUCK::RenderModel(request)) {
-				FinishCopy(a_copy, false);
+				FinishCopy(a_copy, "render request rejected");
 				break;
 			}
 			next(Step::kDraw);
@@ -2396,7 +2435,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 		}
 	case Step::kDraw:
 		if (const auto drawn = ReadPortraitResult(a_copy.drawn.load()); drawn != PortraitResult::kWaiting)
-			FinishCopy(a_copy, drawn == PortraitResult::kMade);
+			FinishCopy(a_copy, drawn == PortraitResult::kMade ? nullptr : "render failed");
 		break;
 	}
 }
@@ -3014,7 +3053,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 		}
 		if (FUCK::Selectable("$RACE_PresetDuplicate"_T))
 			_duplicateAsk = _menuFor;
-		if (!_hosted && entry && entry->crashed && FUCK::Selectable("$RACE_PresetPortraitRetry"_T))
+		if (!_hosted && entry && !entry->damaged && FUCK::Selectable("$RACE_PresetPortraitRetry"_T))
 			_retryAsk = _menuFor;
 		if (FUCK::Selectable("$RACE_PresetDelete"_T))
 			_deleteAsk = _menuFor;
