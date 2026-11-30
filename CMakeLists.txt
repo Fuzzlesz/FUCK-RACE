@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 set(NAME "FUCK-RACE" CACHE STRING "")
-set(VERSION 3.0.0)
+set(VERSION 3.0.1)
 
 # ---- Project ----
 
