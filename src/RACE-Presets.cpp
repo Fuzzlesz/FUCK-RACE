@@ -421,15 +421,7 @@ namespace
 
 	RE::BGSHeadPart* PartOf(const JslotPart& a_part, RE::TESDataHandler* a_dataHandler)
 	{
-		const auto bar = a_part.formIdentifier.rfind('|');
-		if (!a_dataHandler || bar == std::string::npos)
-			return nullptr;
-		RE::FormID  local = 0;
-		const char* first = a_part.formIdentifier.data() + bar + 1;
-		const char* last  = a_part.formIdentifier.data() + a_part.formIdentifier.size();
-		if (std::from_chars(first, last, local, 16).ec != std::errc{})
-			return nullptr;
-		return a_dataHandler->LookupForm<RE::BGSHeadPart>(local, a_part.formIdentifier.substr(0, bar));
+		return a_dataHandler ? SKEE64Compat::FormFromIdentifier<RE::BGSHeadPart>(a_part.formIdentifier) : nullptr;
 	}
 
 	// A preset's face tint, slot by slot from its tintInfo

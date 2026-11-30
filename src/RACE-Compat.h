@@ -67,6 +67,33 @@ namespace SKEE64Compat
 		}
 	}
 
+	// A form from a RaceMenu identifier, "Plugin.esp|0E4DA0", the ID after the bar in hex, a "0x" allowed. RaceMenu writes a light
+	// plugin's form with its light index in the ID too, e.g. TheEyesOfBeauty.esp|18E87B for its 87B, so the ID is cut to what the
+	// plugin's own forms use before it's looked up, as RaceMenu reads it. Uncut, the lookup added the index twice and found nothing:
+	// a preset's light plugin eyes and hair weren't counted, matched to a race, or put back on the player
+	template <class T>
+	T* FormFromIdentifier(std::string_view a_identifier)
+	{
+		const auto bar     = a_identifier.rfind('|');
+		auto*      handler = RE::TESDataHandler::GetSingleton();
+		if (bar == std::string_view::npos || !handler)
+			return nullptr;
+		const auto  plugin = a_identifier.substr(0, bar);
+		const char* first  = a_identifier.data() + bar + 1;
+		const char* last   = a_identifier.data() + a_identifier.size();
+		if (last - first >= 2 && first[0] == '0' && (first[1] == 'x' || first[1] == 'X'))
+			first += 2;
+		RE::FormID local  = 0;
+		const auto result = std::from_chars(first, last, local, 16);
+		if (result.ec != std::errc{} || result.ptr != last)
+			return nullptr;
+		const auto* file = handler->LookupModByName(plugin);
+		if (!file)
+			return nullptr;
+		local &= file->IsLight() ? 0xFFFu : 0xFFFFFFu;
+		return handler->LookupForm<T>(local, plugin);
+	}
+
 	// Forgets an actor's node transforms: its scales, moves and turns from presets and sliders. RaceMenu's preset load forgets them too
 	// but leaves the skeleton as they made it, as NiOverride only resets a node it still has a transform for, so a preset without a head
 	// scale kept the last one's, e.g. an Erin's large head on a human. Forgotten before a race or sex switch, the skeleton that switch
@@ -155,7 +182,8 @@ namespace FittingRoomCompat
 
 // ErinRace (MuErinRace.dll), which finishes an Erin's head after the game builds it: it registers the actor about half a second
 // later, then lays on its own tints and remakes its head parts' normal maps. A portrait drawn before then showed the race's baked
-// rounded nose and missed what its tints add, e.g. a stylised nose's tip.
+// rounded nose and missed what its tints add, e.g. a stylised nose's tip. SKSE loads plugins by name, so MuErinRace.dll always
+// loads after us: it's looked up on first use, which is in game, and kept. Not to be called while plugins are loading
 namespace ErinRaceCompat
 {
 	inline bool IsPresent()

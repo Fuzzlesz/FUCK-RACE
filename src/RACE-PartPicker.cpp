@@ -3,6 +3,7 @@
 #include "API/IconsFontAwesome6.h"
 
 #include "RACE-ColorPicker.h"
+#include "RACE-Compat.h"
 #include "RACE-Inputs.h"
 #include "RACE-Widget.h"
 
@@ -370,21 +371,13 @@ namespace
 		return !glz::read_jsonc(a_data, text);
 	}
 
-	RE::BGSHeadPart* TaggedPart(RE::TESDataHandler& a_data, const std::string& a_identifier)
+	RE::BGSHeadPart* TaggedPart([[maybe_unused]] RE::TESDataHandler& a_data, const std::string& a_identifier)
 	{
 		const auto bar = a_identifier.find('|');
 		if (bar == std::string::npos)
 			return RE::TESForm::LookupByEditorID<RE::BGSHeadPart>(a_identifier);
 
-		RE::FormID  local = 0;
-		const char* first = a_identifier.data() + bar + 1;
-		const char* last  = a_identifier.data() + a_identifier.size();
-		if (last - first >= 2 && first[0] == '0' && (first[1] == 'x' || first[1] == 'X'))
-			first += 2;
-		const auto result = std::from_chars(first, last, local, 16);
-		if (result.ec != std::errc{} || result.ptr != last)
-			return nullptr;
-		return a_data.LookupForm<RE::BGSHeadPart>(local, a_identifier.substr(0, bar));
+		return SKEE64Compat::FormFromIdentifier<RE::BGSHeadPart>(a_identifier);
 	}
 
 	struct PartTagFiles
