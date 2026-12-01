@@ -187,6 +187,7 @@ private:
 	void KeepPortraitVersion();  // with the lock held
 	void StepPortraits();
 	void StepCopy(Copy& a_copy);                           // with the lock held
+	bool HeadBuilding() const;                             // with the lock held
 	void FinishCopy(Copy& a_copy, const char* a_failure);  // with the lock held
 	bool PlaceCopy(Copy& a_copy, const Entry& a_entry);
 	void RemoveCopy(Copy& a_copy);

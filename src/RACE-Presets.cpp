@@ -613,7 +613,7 @@ namespace
 			return file ? file->GetFilename() : std::string_view{};
 		};
 		const auto same = [](std::string_view a, std::string_view b) { return !a.empty() && a.size() == b.size() && _strnicmp(a.data(), b.data(), a.size()) == 0; };
-		constexpr std::string_view kGameFiles[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+		static constexpr std::string_view kGameFiles[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
 
 		const auto faceFile = fileOf(a_face);
 		const auto score    = [&](RE::TESRace* a_race) {
@@ -2404,7 +2404,9 @@ void RacePresets::StepPortraits()
 {
 	// Held throughout, as the window reads the progress
 	std::scoped_lock lock(_lock);
-	DeleteDone();
+	// A copy's head is built on the game's worker threads from models they share, so one is let go only while no head is being built
+	if (!HeadBuilding())
+		DeleteDone();
 
 	// The clock moves by the frame, at most a little, so a pause in the game isn't counted against a copy
 	const auto now = std::chrono::steady_clock::now();
@@ -2426,6 +2428,11 @@ void RacePresets::StepPortraits()
 		FinishPortraits(false);
 }
 
+bool RacePresets::HeadBuilding() const
+{
+	return std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step == Step::kDress || a_copy.step == Step::kBuild; });
+}
+
 void RacePresets::StepCopy(Copy& a_copy)
 {
 	auto next = [&](Step a_step) {
@@ -2443,12 +2450,12 @@ void RacePresets::StepCopy(Copy& a_copy)
 			// The load request is still in _loadAsk when StepPortraits runs. Let active copies finish without starting another
 			if (_portraits.queue.empty() || _loadAsk || _pendingLoad || _clock < _holdCopiesUntil)
 				break;
-			// RaceMenu and FaceGen can still be dressing or building another copy.
-			// Once its own face is present, its settling, texture wait and render can overlap the next copy.
-			if (std::ranges::any_of(_copies, [](const Copy& copy) { return copy.step == Step::kDress || (copy.step == Step::kBuild && !copy.settledFace); }))
+			// One head at a time, as two built at once can share a head model one of them is still filling in. Only renders overlap
+			if (HeadBuilding())
 				break;
 			a_copy.rel = _portraits.queue.back();
 			_portraits.queue.pop_back();
+			logger::info("Presets: making the portrait for {}", a_copy.rel);
 			// Zero marks an idle slot, so skip it if the job counter wraps
 			if (++_lastJob == 0)
 				++_lastJob;
@@ -2522,6 +2529,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 					FinishCopy(a_copy, "head did not match copy");
 					break;
 				}
+				logger::info("Presets: {} came out with another head, building it again ({} of {})", a_copy.rel, a_copy.rebuilds, kRebuildsMax);
 				a_copy.settledFace.reset();
 				a_copy.ref->Disable();
 				a_copy.enableAt = _clock + kRebuildGap;
