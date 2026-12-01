@@ -48,6 +48,59 @@ namespace RACE::Keys
 			return pressed;
 		}
 
+		// One button of a HintBar. A disabled one is drawn greyed and can't be clicked
+		struct Hint
+		{
+			const char*     label;
+			const Shortcut& key;
+			bool            disabled = false;
+		};
+
+		// Which of a HintBar's buttons was clicked this frame, and which is held down with the mouse, or -1
+		struct HintBarResult
+		{
+			int clicked = -1;
+			int held    = -1;
+		};
+
+		// A row of shortcut buttons from the cursor, a_gap apart, shrunk together with their gaps to fit a_room when a theme's font is
+		// too wide, down to a_minScale. The row's width is only known once it's drawn, so a_scale keeps the size it came to for the next
+		// frame: keep it between frames, starting at 1. The keys themselves are left to the caller, as when they count differs by panel
+		inline HintBarResult DrawHintBar(std::span<const Hint> a_hints, float a_room, float a_gap, float& a_scale, float a_minScale = 0.6f)
+		{
+			HintBarResult result;
+			const float   scale  = a_scale;
+			const float   startX = FUCK::GetCursorScreenPos().x;
+			if (scale < 1.0f) {
+				const auto inner = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing);
+				FUCK::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(inner.x * scale, inner.y));
+			}
+			for (int i = 0; i < static_cast<int>(a_hints.size()); ++i) {
+				const auto& hint = a_hints[i];
+				if (i > 0)
+					FUCK::SameLine(0.0f, a_gap * scale);
+				FUCK::BeginDisabled(hint.disabled);
+				if (DrawShortcutButton(hint.label, hint.key, scale) && !hint.disabled)
+					result.clicked = i;
+				if (FUCK::IsItemActive())
+					result.held = i;
+				FUCK::EndDisabled();
+			}
+			if (scale < 1.0f)
+				FUCK::PopStyleVar();
+
+			// Next frame's size: the room over the row's width at full size, taken as its width now over its size. What doesn't
+			// shrink with it (the buttons' padding) makes that a touch small, so it settles in a frame or two, and a small change is
+			// left alone so it doesn't flicker
+			const float drawn = FUCK::GetItemRectMax().x - startX;
+			if (drawn > 0.0f && a_room > 0.0f) {
+				const float fit = std::clamp(a_room * scale / drawn, a_minScale, 1.0f);
+				if (std::abs(fit - scale) > 0.005f)
+					a_scale = fit;
+			}
+			return result;
+		}
+
 		inline bool HasPanelPadFocus()
 		{
 			return FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad &&

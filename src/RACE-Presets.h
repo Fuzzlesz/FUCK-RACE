@@ -289,6 +289,7 @@ private:
 	bool                _lastReplace       = false;
 	float               _footerHeight      = 0.0f;
 	float               _matchRaceSexWidth = 0.0f;
+	float               _actionScale       = 1.0f;   // the footer's buttons after Apply, under 1 when they don't fit (DrawHintBar)
 	bool                _focusCardSize     = false;
 	bool                _showCardTips      = false;
 	ImVec2              _tipMouseAt{};

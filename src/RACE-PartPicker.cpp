@@ -1400,33 +1400,21 @@ void RacePartPicker::Draw()
 			FUCK::SetTooltip(chosenPart->plugin.c_str());
 	}
 
-	// Draw the hints unseen at full size once, then use that width to fit them on one row. Measuring the scaled row again
-	// would make the size chase itself each frame. Leave an extra gap at the right since labels and gaps shrink unevenly
-	const float hintsRoom = FUCK::GetContentRegionAvail().x - spacing * 3.0f;
-	const bool  measuring = _hintFullW <= 0.0f;
-	_hintScale            = measuring || hintsRoom <= 0.0f ? 1.0f : std::clamp(hintsRoom / _hintFullW, 0.6f, 1.0f);
-	if (measuring)
-		FUCK::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
-	const float hintsX   = FUCK::GetCursorScreenPos().x;
-	const float s        = _hintScale;
-	const auto  drawHint = [&](const char* label, const PanelKeys::Shortcut& key) {
-		return PanelKeys::DrawShortcutButton(label, key, s);
+	// The hints on one row, an extra gap left at the right
+	const PanelKeys::Hint hints[] = {
+		{ "$RACE_PartsAccept"_T, PanelKeys::kAccept },
+		{ "$RACE_PartsCancel"_T, PanelKeys::kCancel },
+		{ "$RACE_PartsCompare"_T, PanelKeys::kCompare },
+		{ "$RACE_PartsRandom"_T, PanelKeys::kRandom },
 	};
-	if (drawHint("$RACE_PartsAccept"_T, PanelKeys::kAccept) && settled && !searchSubmitted)
+	const auto hinted = PanelKeys::DrawHintBar(hints, FUCK::GetContentRegionAvail().x - spacing * 3.0f, spacing * 3.0f, _hintScale);
+	if (hinted.clicked == 0 && settled && !searchSubmitted)
 		_acceptAsk = _selected;
-	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	if (drawHint("$RACE_PartsCancel"_T, PanelKeys::kCancel) && !tabLeavesSearch)
+	if (hinted.clicked == 1 && !tabLeavesSearch)
 		_cancelAsk = true;
-	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	(void)drawHint("$RACE_PartsCompare"_T, PanelKeys::kCompare);
-	const bool compareHeld = FUCK::IsItemActive();  // held with the mouse, as with the key
-	FUCK::SameLine(0.0f, spacing * 3.0f * s);
-	if (drawHint("$RACE_PartsRandom"_T, PanelKeys::kRandom) && settled)
+	const bool compareHeld = hinted.held == 2;  // held with the mouse, as with the key
+	if (hinted.clicked == 3 && settled)
 		_randomAsk = true;
-	if (measuring) {
-		_hintFullW = std::max(1.0f, FUCK::GetItemRectMax().x - hintsX);
-		FUCK::PopStyleVar();
-	}
 
 	if (settled) {
 		// Enter and Esc can end an edit in InputText. Leave that press with the field

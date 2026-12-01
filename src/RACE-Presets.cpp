@@ -3437,39 +3437,31 @@ void RacePresets::DrawFooter()
 			FUCK::SetTooltip("$RACE_PresetMatchBodyTip"_T);
 	}
 
-	const bool shortcuts  = !typing && !entered && !IsSettling() && RaceWidget::CanFocusSearch();
-	const auto drawAction = [&](const char* label, const PanelKeys::Shortcut& key) {
-		const bool clicked = PanelKeys::DrawShortcutButton(label, key);
-		return clicked || (shortcuts && (!padInput || PanelKeys::HasPanelPadFocus()) && FUCK::IsKeyPressed(padInput ? key.gamepadEvent : key.keyboardEvent, false));
-	};
+	const bool shortcuts = !typing && !entered && !IsSettling() && RaceWidget::CanFocusSearch();
 	// The icon button adds a row gap of its own at the start of a line. Keep the same gap as the row above.
 	FUCK::Dummy(ImVec2(0.0f, 0.0f));
 	FUCK::SameLine(0.0f, 0.0f);
 	drawApply();
 
-	const char* randomLabel = "$RACE_PartsRandom"_T;
-	const char* importLabel = "$RACE_PresetImportHead"_T;
-	const char* remake = "$RACE_PortraitsRemake"_T;
-	const char* stop = "$RACE_PortraitsStop"_T;
-	const auto iconWidth = [&](const PanelKeys::Shortcut& key) {
-		ImVec2 size{};
-		FUCK::GetIconForKey(padInput ? key.gamepad : key.keyboard, &size);
-		return size.x;
+	// The rest after Apply, which stays full size, shrunk together to fit what's left of the line, just short of its edge
+	const std::string portraitsLabel = std::string(making ? "$RACE_PortraitsStop"_T : "$RACE_PortraitsRemake"_T) + "###RACE_RemakePortraits";
+	const PanelKeys::Hint actions[] = {
+		{ "$RACE_PartsRandom"_T, PanelKeys::kRandom },
+		{ "$RACE_PresetImportHead"_T, PanelKeys::kImportHead },
+		{ portraitsLabel.c_str(), PanelKeys::kRemakePortraits, _entries.empty() },
 	};
-	const float overhead = std::max(0.0f, FUCK::GetItemRectSize().x - iconWidth(PanelKeys::kAccept) - FUCK::CalcTextSize("$RACE_PresetApply"_T).x);
-	const float natural = iconWidth(PanelKeys::kRandom) + iconWidth(PanelKeys::kImportHead) + iconWidth(PanelKeys::kRemakePortraits) +
-		FUCK::CalcTextSize(randomLabel).x + FUCK::CalcTextSize(importLabel).x +
-		std::max(FUCK::CalcTextSize(remake).x, FUCK::CalcTextSize(stop).x) + 3.0f * overhead;
-	const float available = lineX + lineW - FUCK::GetItemRectMax().x;
-	const float gap = std::clamp((available - natural - 4.0f) / 3.0f, 0.0f, spacing);
-	const float scale = std::clamp((available - 3.0f * gap - 4.0f) / std::max(natural, 1.0f), 0.01f, 1.0f);
-	if (scale < 1.0f) {
-		const auto inner = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing);
-		FUCK::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(inner.x * scale, inner.y));
-		FUCK::PushFont(nullptr, FUCK::GetTextLineHeight() * scale);
-	}
-	FUCK::SameLine(0.0f, gap);
-	if (drawAction(randomLabel, PanelKeys::kRandom)) {
+	FUCK::SameLine(0.0f, spacing);
+	const float room  = lineX + lineW - FUCK::GetCursorScreenPos().x - 4.0f;
+	const auto  acted = PanelKeys::DrawHintBar(actions, room, spacing, _actionScale, 0.01f);
+
+	// A button clicked, or its key pressed while the shortcuts count
+	const auto asked = [&](int a_index) {
+		const auto& key = actions[a_index].key;
+		return acted.clicked == a_index ||
+		       (!actions[a_index].disabled && shortcuts && (!padInput || PanelKeys::HasPanelPadFocus()) &&
+		        FUCK::IsKeyPressed(padInput ? key.gamepadEvent : key.keyboardEvent, false));
+	};
+	if (asked(0)) {
 		std::vector<const Entry*> choices;
 		for (const auto& entry : _entries) {
 			if (entry.bodyRead && !entry.damaged && entry.missingMods.empty() && entry.rel != _selected && Matches(entry))
@@ -3484,23 +3476,13 @@ void RacePresets::DrawFooter()
 	}
 
 
-	FUCK::SameLine(0.0f, gap);
-	if (drawAction(importLabel, PanelKeys::kImportHead))
+	if (asked(1))
 		_importHeadAsk = true;
-
-	FUCK::SameLine(0.0f, gap);
-	const std::string portraitsLabel = std::string(making ? stop : remake) + "###RACE_RemakePortraits";
-	FUCK::BeginDisabled(_entries.empty());
-	if (drawAction(portraitsLabel.c_str(), PanelKeys::kRemakePortraits) && !_entries.empty()) {
+	if (asked(2)) {
 		if (making)
 			_stopAsk = true;
 		else
 			_remakeAsk = true;
-	}
-	FUCK::EndDisabled();
-	if (scale < 1.0f) {
-		FUCK::PopFont();
-		FUCK::PopStyleVar();
 	}
 }
 

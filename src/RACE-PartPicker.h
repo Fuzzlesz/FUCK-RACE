@@ -93,8 +93,7 @@ private:
 	bool              _scrollToSelected = false;
 	bool              _comparing        = false;  // the part it opened on shown while Alt or the pad's X is held
 	bool              _randomAsk        = false;
-	float             _hintScale        = 1.0f;   // the hints' size, under 1 when a theme's font is too wide for them
-	float             _hintFullW        = 0.0f;   // their width at full size, measured once
+	float             _hintScale        = 1.0f;   // the hints' size, under 1 when a theme's font is too wide for them (DrawHintBar)
 	bool              _favouritesOnly   = false;
 	bool              _tagsOpen         = false;
 	bool              _pluginHeaders    = false;  // the list grouped under a header for each plugin, kept in parts.ini
