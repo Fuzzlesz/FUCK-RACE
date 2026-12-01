@@ -13,6 +13,7 @@ set(headers ${headers}
 	src/RACE-Compat.h
 	src/RACE-Equip.h
 	src/RACE-Hooks.h
+	src/RACE-IniList.h
 	src/RACE-Inputs.h
 	src/RACE-Light.h
 	src/RACE-PartPicker.h

@@ -5,6 +5,7 @@
 
 #include "RACE-Camera.h"
 #include "RACE-Compat.h"
+#include "RACE-IniList.h"
 #include "RACE-Inputs.h"
 #include "RACE-PartPicker.h"
 #include "RACE-Settings.h"
@@ -278,6 +279,9 @@ namespace
 
 	std::string ConfigDir() { return FUCK::PluginSettings().GetConfigDirectory(); }
 	std::string FavouritesPath() { return ConfigDir() + "\\presets.ini"; }
+
+	// FUCK keeps the favourites, in this plugin's favourites.json, each preset's path from the presets folder, lowercased
+	constexpr const char* kFavouritesList = "Presets";
 	std::string InFlightPath() { return ConfigDir() + "\\PortraitsInProgress.txt"; }
 
 	// Allow subfolders, but keep the name relative to the presets folder. Windows trims trailing dots and spaces
@@ -1002,7 +1006,7 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 		if (ChangeSex(a_movie, a_menuInstance, a_body.sex)) {
 			a_switch.switched = true;
 			a_switch.waiting  = true;
-			a_switch.since    = std::chrono::steady_clock::now();
+			a_switch.since   = std::chrono::steady_clock::now();
 			return SwitchResult::kWaiting;
 		}
 		logger::warn("Presets: couldn't switch to the preset's sex, keeping the current sex");
@@ -1015,7 +1019,7 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 			if (ChangeRace(a_movie, a_menuInstance, a_body.races)) {
 				a_switch.switched = true;
 				a_switch.waiting  = true;
-				a_switch.since    = std::chrono::steady_clock::now();
+				a_switch.since   = std::chrono::steady_clock::now();
 				return SwitchResult::kWaiting;
 			}
 			logger::warn("Presets: couldn't switch to a race for the preset, keeping the current race");
@@ -1136,10 +1140,14 @@ void RacePresets::Scan()
 		_scanAsk = true;
 }
 
+// The favourites from FUCK, and the rest from presets.ini
 void RacePresets::LoadFavourites()
 {
+	FUCK::ForEachFavourite(kFavouritesList, [&](const char* a_rel) { _favourites.insert(a_rel); });
+
 	CSimpleIniA ini;
 	ini.SetUnicode();
+	ini.SetMultiKey();
 	const bool loaded = ini.LoadFile(FavouritesPath().c_str()) >= 0;
 
 	// Portraits from an older version are made again: from now, the first time this version starts, else from when it first did
@@ -1152,29 +1160,21 @@ void RacePresets::LoadFavourites()
 	if (!loaded)
 		return;
 
-	CSimpleIniA::TNamesDepend keys;
-	ini.GetAllKeys("Favourites", keys);
-	for (const auto& key : keys)
-		_favourites.insert(Lower(key.pItem));
-
-	CSimpleIniA::TNamesDepend skips;
-	ini.GetAllKeys("PortraitSkips", skips);
-	for (const auto& key : skips)
-		_crashed.insert(Lower(key.pItem));
+	for (const auto& rel : IniList::Read(ini, "PortraitSkips"))
+		_crashed.insert(Lower(rel));
 
 	_cardColumns = std::clamp(static_cast<int>(ini.GetLongValue("View", "Columns", 4)), 3, 7);
 	_sort        = std::clamp(static_cast<int>(ini.GetLongValue("View", "Sort", kSortName)), static_cast<int>(kSortName), static_cast<int>(kSortSex));
 }
 
-// The whole file: favourites, portraits skipped after a crash, how the cards are shown, and which portraits are out of date
+// The whole of presets.ini: portraits skipped after a crash, how the cards are shown, and which portraits are out of date. FUCK saves the
+// favourites itself
 void RacePresets::SaveFavourites() const
 {
 	CSimpleIniA ini;
 	ini.SetUnicode();
-	for (const auto& rel : _favourites)
-		ini.SetBoolValue("Favourites", rel.c_str(), true);
-	for (const auto& rel : _crashed)
-		ini.SetBoolValue("PortraitSkips", rel.c_str(), true);
+	ini.SetMultiKey();
+	IniList::Write(ini, "PortraitSkips", _crashed);
 	if (_cardColumns != 4)
 		ini.SetLongValue("View", "Columns", _cardColumns);
 	if (_sort != kSortName)
@@ -1189,10 +1189,11 @@ void RacePresets::SaveFavourites() const
 
 void RacePresets::ToggleFavourite(const std::string& a_rel)
 {
-	const auto key = Lower(a_rel);
-	if (!_favourites.erase(key))
+	const auto key       = Lower(a_rel);
+	const bool favourite = !_favourites.erase(key);
+	if (favourite)
 		_favourites.insert(key);
-	SaveFavourites();
+	FUCK::SetFavourite(kFavouritesList, key.c_str(), favourite);
 }
 
 RacePresets::Entry* RacePresets::Find(const std::string& a_rel)
@@ -2004,7 +2005,7 @@ bool RacePresets::DeletePreset(const std::string& a_rel)
 	{
 		std::scoped_lock lock(_lock);
 		if (_favourites.erase(Lower(a_rel)))
-			SaveFavourites();
+			FUCK::SetFavourite(kFavouritesList, Lower(a_rel).c_str(), false);
 		if (_selected == a_rel)
 			_selected.clear();
 	}
@@ -2067,8 +2068,11 @@ std::optional<std::string> RacePresets::RenamePreset(const std::string& a_rel, c
 
 	{
 		std::scoped_lock lock(_lock);
-		if (_favourites.erase(Lower(a_rel)))
+		if (_favourites.erase(Lower(a_rel))) {
 			_favourites.insert(Lower(rel));
+			FUCK::SetFavourite(kFavouritesList, Lower(a_rel).c_str(), false);
+			FUCK::SetFavourite(kFavouritesList, Lower(rel).c_str(), true);
+		}
 		if (_crashed.erase(Lower(a_rel)))
 			_crashed.insert(Lower(rel));
 		SaveFavourites();

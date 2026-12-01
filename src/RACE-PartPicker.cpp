@@ -582,6 +582,9 @@ namespace
 	}
 
 	std::string PartsIniPath() { return FUCK::PluginSettings().GetConfigDirectory() + "\\parts.ini"; }
+
+	// FUCK keeps the favourites, in this plugin's favourites.json, as each part's lowercased plugin|editor ID
+	constexpr const char* kFavouritesList = "Parts";
 }
 
 void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
@@ -1256,7 +1259,7 @@ void RacePartPicker::Draw()
 						_favourites.insert(part->favourite);
 					else
 						_favourites.erase(part->favourite);
-					SaveFavourites();
+					FUCK::SetFavourite(kFavouritesList, part->favourite.c_str(), favourite);
 				}
 
 				// A press on the one chosen takes it, as do E, Enter, the pad's A, and Accept
@@ -1462,25 +1465,23 @@ void RacePartPicker::Draw()
 	FUCK::PopItemFlag();
 }
 
+// The favourites from FUCK, and the view from parts.ini
 void RacePartPicker::LoadFavourites()
 {
+	FUCK::ForEachFavourite(kFavouritesList, [&](const char* a_part) { _favourites.insert(a_part); });
+
 	CSimpleIniA ini;
 	ini.SetUnicode();
 	if (ini.LoadFile(PartsIniPath().c_str()) < 0)
 		return;
-	CSimpleIniA::TNamesDepend keys;
-	ini.GetAllKeys("Favourites", keys);
-	for (const auto& key : keys)
-		_favourites.insert(Lower(key.pItem));
 	_pluginHeaders = ini.GetBoolValue("View", "PluginHeaders", false);
 }
 
+// The view, as FUCK saves the favourites itself
 void RacePartPicker::SaveFavourites() const
 {
 	CSimpleIniA ini;
 	ini.SetUnicode();
-	for (const auto& key : _favourites)
-		ini.SetBoolValue("Favourites", key.c_str(), true);
 	if (_pluginHeaders)
 		ini.SetBoolValue("View", "PluginHeaders", true);
 	std::error_code ec;
