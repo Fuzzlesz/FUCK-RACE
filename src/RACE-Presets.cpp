@@ -630,10 +630,47 @@ namespace
 		std::ranges::stable_sort(a_races, [&](RE::TESRace* a, RE::TESRace* b) { return score(a) < score(b); });
 	}
 
+	// A head part's morph file that isn't a FaceGen morph, as the game's file system resolves it, else "". One crashes the game while
+	// the head is built, on the player as on a portrait's copy, e.g. a BodySlide body morph built to the head's own .tri path
+	std::string BrokenMorphOf(RE::BGSHeadPart* a_part, int a_depth = 0)
+	{
+		static std::mutex                                   lock;
+		static std::unordered_map<std::string, bool>        checked;  // by path, lowercased: whether it's a FaceGen morph
+		if (!a_part || a_depth > 4)
+			return {};
+		for (auto& morph : a_part->morphs) {
+			const char* model = morph.GetModel();
+			if (!model || !*model)
+				continue;
+			const auto key = Lower(model);
+			bool       good;
+			{
+				std::scoped_lock guard(lock);
+				const auto       found = checked.find(key);
+				if (found == checked.end()) {
+					// A missing file the game skips, so only one that's there and isn't a FaceGen morph counts
+					RE::BSResourceNiBinaryStream stream(std::format("Meshes\\{}", model));
+					char                         magic[8]{};
+					good = !stream.good() || !stream.read(magic, 8) || std::string_view(magic, 5) == "FRTRI";
+					checked.emplace(key, good);
+				} else {
+					good = found->second;
+				}
+			}
+			if (!good)
+				return model;
+		}
+		for (auto* extra : a_part->extraParts) {
+			if (auto broken = BrokenMorphOf(extra, a_depth + 1); !broken.empty())
+				return broken;
+		}
+		return {};
+	}
+
 	// Read the .jslot for race and sex clues, since RaceMenu's preset reader only gives us the names of the parts.
 	// Eyes or brows can narrow down the races when several share a face. Return false if the .jslot can't be read
 	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex,
-		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr)
+		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr, std::string* a_brokenMorph = nullptr)
 	{
 		const auto preset = ReadJslot(a_file);
 		if (!preset)
@@ -678,6 +715,8 @@ namespace
 				face = head;
 			else if (head)
 				others.push_back(head);
+			if (a_brokenMorph && a_brokenMorph->empty())
+				*a_brokenMorph = BrokenMorphOf(head);
 		}
 
 		// The sex by the face, else by the most of the other parts made for one, as a head mod's face can be marked for neither or
@@ -1109,6 +1148,7 @@ void RacePresets::MergeScan(std::vector<Entry> a_found)
 			entry.races          = std::move(old->races);
 			entry.sex            = old->sex;
 			entry.damaged        = old->damaged;
+			entry.brokenMorph    = std::move(old->brokenMorph);
 		}
 	}
 	_entries = std::move(a_found);
@@ -1809,7 +1849,8 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 		std::vector<RE::TESRace*> races;
 		int                       sex     = -1;
 		std::vector<std::string> mods, missing;
-		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing);
+		std::string              broken;
+		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing, &broken);
 
 		std::scoped_lock lock(_lock);
 		if (auto* entry = Find(rel)) {
@@ -1822,7 +1863,8 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 			entry->sliders     = ok ? ArraySize(out, "morphs") : 0;
 			entry->races       = std::move(races);
 			entry->sex         = sex;
-			entry->damaged     = damaged;
+			entry->damaged     = damaged || !broken.empty();
+			entry->brokenMorph = std::move(broken);
 		}
 	}
 }
@@ -2474,7 +2516,12 @@ void RacePresets::StepCopy(Copy& a_copy)
 			// Its race and sex, should the list not have read it yet
 			auto* entry = Find(a_copy.rel);
 			if (entry && !entry->read && entry->races.empty() && entry->sex < 0)
-				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex);
+				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex, nullptr, nullptr, &entry->brokenMorph);
+			if (entry && !entry->brokenMorph.empty()) {
+				entry->damaged = true;
+				FinishCopy(a_copy, std::format("its head's morph file {} isn't a FaceGen morph", entry->brokenMorph).c_str());
+				break;
+			}
 			if (!entry || !PlaceCopy(a_copy, *entry)) {
 				FinishCopy(a_copy, entry ? "could not place copy" : "preset missing");
 				break;
@@ -2838,7 +2885,8 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 				break;
 			if (entry.bodyRead || entry.read)
 				continue;
-			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods);
+			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.brokenMorph) ||
+			                 !entry.brokenMorph.empty();
 			entry.bodyRead = true;
 		}
 	}
@@ -3171,7 +3219,9 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 			if (_showCardTips && r.hovered && !mouseMenu) {
 				// Its path without the extension, as every preset here is a .jslot
 				std::string tip = fs::path(entry.rel).replace_extension().string();
-				if (entry.damaged)
+				if (!entry.brokenMorph.empty())
+					tip += std::format("\n{}\n{}", "$RACE_PresetBrokenMorph"_T, entry.brokenMorph);
+				else if (entry.damaged)
 					tip += std::format("\n{}", "$RACE_PresetDamaged"_T);
 				if (entry.crashed)
 					tip += std::format("\n{}", "$RACE_PresetPortraitCrashed"_T);
@@ -3425,7 +3475,7 @@ void RacePresets::DrawFooter()
 		FUCK::SameLine();
 		const float room = std::max(0.0f, statusW - FUCK::CalcTextSize(name.c_str()).x - spacing);
 		if (selected->damaged)
-			FUCK::TextColored(kNoteBad, "%s", Fit("$RACE_PresetDamagedShort"_T, room).c_str());
+			FUCK::TextColored(kNoteBad, "%s", Fit(selected->brokenMorph.empty() ? "$RACE_PresetDamagedShort"_T : "$RACE_PresetBrokenMorphShort"_T, room).c_str());
 		else if (!selected->missingMods.empty())
 			FUCK::TextColored(kNoteBad, "%s", Fit(std::format("{} {}", "$RACE_PresetMissingCount"_T, selected->missingMods.size()), room).c_str());
 		else if (!selected->folder.empty())

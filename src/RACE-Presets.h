@@ -45,7 +45,8 @@ private:
 		std::int64_t headTime       = 0;      // the paired export's write time
 		bool         hasPortrait    = false;
 		bool         portraitFailed = false;
-		bool         damaged        = false;  // the file can't be read: empty, or not a preset
+		bool         damaged        = false;  // the file can't be read: empty, or not a preset. Also set for a broken morph below
+		std::string  brokenMorph;             // a head part's morph file that isn't a FaceGen morph, which would crash the game on a load
 		bool         crashed        = false;  // the game went down while its portrait was being made, so portraits skip it until it's retried
 		bool         bodyRead       = false;  // its race and sex read from the file, as a host does without RaceMenu's reader
 
