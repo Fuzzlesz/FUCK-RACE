@@ -71,6 +71,7 @@ namespace RACE::Keys
 			HintBarResult result;
 			const float   scale  = a_scale;
 			const float   startX = FUCK::GetCursorScreenPos().x;
+			const float   fontPx = FUCK::GetTextLineHeight();
 			if (scale < 1.0f) {
 				const auto inner = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemInnerSpacing);
 				FUCK::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(inner.x * scale, inner.y));
@@ -90,13 +91,15 @@ namespace RACE::Keys
 				FUCK::PopStyleVar();
 
 			// Next frame's size: the room over the row's width at full size, taken as its width now over its size. What doesn't
-			// shrink with it (the buttons' padding) makes that a touch small, so it settles in a frame or two, and a small change is
-			// left alone so it doesn't flicker
+			// shrink with it (the buttons' padding) makes that a touch small, so it settles in a frame or two. Fonts are drawn at
+			// whole pixel sizes, so the width steps rather than scaling smoothly: rounded down to a whole size, the row settles on
+			// the largest that fits rather than going back and forth between one size too wide and one that leaves room
 			const float drawn = FUCK::GetItemRectMax().x - startX;
-			if (drawn > 0.0f && a_room > 0.0f) {
-				const float fit = std::clamp(a_room * scale / drawn, a_minScale, 1.0f);
-				if (std::abs(fit - scale) > 0.005f)
-					a_scale = fit;
+			if (drawn > 0.0f && a_room > 0.0f && fontPx > 0.0f) {
+				float fit = a_room * scale / drawn;
+				if (fit < 1.0f)
+					fit = std::floor(fontPx * fit) / fontPx;
+				a_scale = std::clamp(fit, a_minScale, 1.0f);
 			}
 			return result;
 		}
