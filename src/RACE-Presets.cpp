@@ -2498,9 +2498,11 @@ void RacePresets::StepPortraits()
 		FinishPortraits(false);
 }
 
+// A copy being dressed, or its head being built till its own face is there. Once it is, its settling, texture wait and render overlap
+// the next copy's, which is most of what makes a batch quick
 bool RacePresets::HeadBuilding() const
 {
-	return std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step == Step::kDress || a_copy.step == Step::kBuild; });
+	return std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step == Step::kDress || (a_copy.step == Step::kBuild && !a_copy.settledFace); });
 }
 
 void RacePresets::StepCopy(Copy& a_copy)
@@ -2520,12 +2522,11 @@ void RacePresets::StepCopy(Copy& a_copy)
 			// The load request is still in _loadAsk when StepPortraits runs. Let active copies finish without starting another
 			if (_portraits.queue.empty() || _loadAsk || _pendingLoad || _clock < _holdCopiesUntil)
 				break;
-			// One head at a time, as two built at once can share a head model one of them is still filling in. Only renders overlap
+			// One head at a time, as two built at once can share a head model one of them is still filling in
 			if (HeadBuilding())
 				break;
 			a_copy.rel = _portraits.queue.back();
 			_portraits.queue.pop_back();
-			logger::info("Presets: making the portrait for {}", a_copy.rel);
 			// Zero marks an idle slot, so skip it if the job counter wraps
 			if (++_lastJob == 0)
 				++_lastJob;
