@@ -1554,12 +1554,17 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		}
 	}
 
-	// LT and RT step RaceMenu's tabs as they would, as this panel holds the pad and RaceMenu doesn't see them
-	int tabStep = 0;
+	// LT and RT step RaceMenu's tabs as they would, as this panel holds the pad and RaceMenu doesn't see them, and its Done key, as this
+	// panel holds the keyboard under the mouse
+	int  tabStep = 0;
+	bool done    = false;
 	{
 		std::scoped_lock lock(_lock);
 		tabStep = std::exchange(_tabStepAsk, 0);
+		done    = std::exchange(_doneAsk, false);
 	}
+	if (done)
+		a_menuInstance.Invoke("onDoneClicked", nullptr, nullptr, 0);
 	if (tabStep != 0) {
 		RE::GFxValue modeSelect;
 		if (a_menuInstance.GetMember("modeSelect", &modeSelect) && modeSelect.IsObject()) {
@@ -3519,6 +3524,19 @@ void RacePresets::DrawFooter()
 	}
 
 	const bool shortcuts = !typing && !entered && !IsSettling() && RaceWidget::CanFocusSearch();
+
+	// RaceMenu's Done on its Ready Weapon key, R by default, as on its other tabs. The key is this panel's while the mouse is over it,
+	// so it's passed on to RaceMenu then; beside it, RaceMenu has it itself. Not on the bar, as it isn't this panel's
+	if (!_hosted && !padInput) {
+		auto*      controls = RE::ControlMap::GetSingleton();
+		auto*      events   = RE::UserEvents::GetSingleton();
+		const auto key      = controls && events ? controls->GetMappedKey(events->readyWeapon, RE::INPUT_DEVICE::kKeyboard) : RE::ControlMap::kInvalid;
+		const bool down     = key != RE::ControlMap::kInvalid && FUCK::IsInputDown(key);
+		const bool over     = FUCK::GetMousePos().x <= FUCK::GetWindowPos().x + FUCK::GetWindowSize().x;
+		if (down && !_doneKeyDown && shortcuts && over)
+			_doneAsk = true;
+		_doneKeyDown = down;
+	}
 	// The icon button adds a row gap of its own at the start of a line. Keep the same gap as the row above.
 	FUCK::Dummy(ImVec2(0.0f, 0.0f));
 	FUCK::SameLine(0.0f, 0.0f);
@@ -3529,7 +3547,7 @@ void RacePresets::DrawFooter()
 	const PanelKeys::Hint actions[] = {
 		{ "$RACE_PartsRandom"_T, PanelKeys::kRandom },
 		{ "$RACE_PresetImportHead"_T, PanelKeys::kImportHead },
-		{ portraitsLabel.c_str(), PanelKeys::kRemakePortraits, _entries.empty() },
+		{ portraitsLabel.c_str(), PanelKeys::kRemakePortraits, _entries.empty(), making ? "$RACE_PortraitsRemake"_T : "$RACE_PortraitsStop"_T },
 	};
 	FUCK::SameLine(0.0f, spacing);
 	const float room  = lineX + lineW - FUCK::GetCursorScreenPos().x - 4.0f;

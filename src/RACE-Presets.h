@@ -248,6 +248,8 @@ private:
 	int                                                _tabStepAsk     = 0;     // LT or RT, passed on to RaceMenu's tabs while this panel holds the pad
 	double                                             _tabStepsFrom   = -1.0;  // LT and RT passed on from then, set as the window first draws
 	bool                                               _stopAsk        = false;
+	bool                                               _doneAsk        = false; // RaceMenu's Done, its key pressed over this panel
+	bool                                               _doneKeyDown    = false; // the key held last frame, so a press counts once
 	bool                                               _scanAsk        = true;
 	std::optional<std::string>                         _duplicateAsk;
 	std::optional<std::string>                         _deleteAsk;

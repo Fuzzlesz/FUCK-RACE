@@ -33,7 +33,7 @@ namespace RACE::Keys
 		inline constexpr Shortcut kCompare         { static_cast<uint32_t>(Keyboard::kLeftAlt), kGP_L3, ImGuiKey_LeftAlt, ImGuiKey_GamepadL3 };
 		inline constexpr Shortcut kRandom          { static_cast<uint32_t>(Keyboard::kF3),      kGP_LB, ImGuiKey_F3,      ImGuiKey_GamepadL1 };
 		inline constexpr Shortcut kImportHead      { static_cast<uint32_t>(Keyboard::kF9),      kGP_L3, ImGuiKey_F9,      ImGuiKey_GamepadL3 };
-		inline constexpr Shortcut kRemakePortraits { static_cast<uint32_t>(Keyboard::kR),       kGP_R3, ImGuiKey_R,       ImGuiKey_GamepadR3 };
+		inline constexpr Shortcut kRemakePortraits { static_cast<uint32_t>(Keyboard::kP),       kGP_R3, ImGuiKey_P,       ImGuiKey_GamepadR3 };
 
 		inline bool DrawShortcutButton(const char* a_label, const Shortcut& a_key, float a_scale = 1.0f)
 		{
@@ -48,12 +48,14 @@ namespace RACE::Keys
 			return pressed;
 		}
 
-		// One button of a HintBar. A disabled one is drawn greyed and can't be clicked
+		// One button of a HintBar. A disabled one is drawn greyed and can't be clicked. One whose label changes, e.g. Remake to Stop, keeps
+		// room for whichever is wider, so the row doesn't shift or resize as it changes
 		struct Hint
 		{
 			const char*     label;
 			const Shortcut& key;
 			bool            disabled = false;
+			const char*     other    = nullptr;
 		};
 
 		// Which of a HintBar's buttons was clicked this frame, and which is held down with the mouse, or -1
@@ -86,6 +88,13 @@ namespace RACE::Keys
 				if (FUCK::IsItemActive())
 					result.held = i;
 				FUCK::EndDisabled();
+				if (hint.other) {
+					const float extra = FUCK::CalcTextSize(hint.other, nullptr, true).x - FUCK::CalcTextSize(hint.label, nullptr, true).x;
+					if (extra > 0.0f) {
+						FUCK::SameLine(0.0f, 0.0f);
+						FUCK::Dummy(ImVec2(extra * scale, 0.0f));
+					}
+				}
 			}
 			if (scale < 1.0f)
 				FUCK::PopStyleVar();
