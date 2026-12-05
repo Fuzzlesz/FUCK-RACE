@@ -257,6 +257,16 @@ namespace
 		g_done.push_back({ std::move(a_ref), std::chrono::steady_clock::now() });
 	}
 
+	// Our records are never saved, so a copy that ends up in a save points at an ID the load can give to another record, and is rebuilt
+	// from that one, which crashes. A copy let go of points at the player's record instead
+	void ForgetRecord(RE::TESObjectREFR* a_ref)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* own    = player ? player->GetActorBase() : nullptr;
+		if (a_ref && own)
+			a_ref->data.objectReference = own;
+	}
+
 	// Give each retired copy its own grace period, even if RaceMenu closed and reopened
 	void DeleteDone()
 	{
@@ -273,6 +283,7 @@ namespace
 		}
 		for (auto& done : due) {
 			done.ref->Disable();
+			ForgetRecord(done.ref.get());
 			done.ref->SetDelete(true);
 		}
 	}
@@ -2321,6 +2332,18 @@ bool RacePresets::PlaceCopy(Copy& a_copy, const Entry& a_entry)
 		actor->SwitchRace(npc->race, false);
 
 	return true;
+}
+
+// Copies about as the game saves, mid-portraits or waiting to be let go, are let go of and their records forgotten (ForgetRecord)
+void RacePresets::OnSaveGame()
+{
+	{
+		std::scoped_lock lock(_lock);
+		StopPortraits();
+	}
+	std::scoped_lock lock(g_doneLock);
+	for (auto& done : g_done)
+		ForgetRecord(done.ref.get());
 }
 
 void RacePresets::RemoveCopy(Copy& a_copy)

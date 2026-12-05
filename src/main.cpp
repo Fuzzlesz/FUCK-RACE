@@ -2,6 +2,7 @@
 
 #include "RACE-Compat.h"
 #include "RACE-Hooks.h"
+#include "RACE-Presets.h"
 
 void InitializeLog()
 {
@@ -63,6 +64,8 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 			} else {
 				SKSE::log::error("FUCK.dll not found or version mismatch. Tool disabled.");
 			}
+		} else if (msg->type == SKSE::MessagingInterface::kSaveGame) {
+			RacePresets::GetSingleton()->OnSaveGame();
 		}
 	});
 	return true;

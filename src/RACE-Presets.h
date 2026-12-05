@@ -12,6 +12,7 @@ public:
 	void InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 	void OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode);
 	void OnRaceMenuClose();
+	void OnSaveGame();
 
 	// Whether RaceMenu's panel is ours, so its ShowAll stays hidden
 	bool ReplacesPanel() const;
