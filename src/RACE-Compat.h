@@ -192,3 +192,49 @@ namespace ErinRaceCompat
 		return present;
 	}
 }
+
+// Feet of Skyrim plants the feet and moves the hips to match as RaceMenu turns the character, so the face the camera follows bobs.
+// Its own switch (FoS::Options' first member, from its PDB) is turned off while RaceMenu's open, on the one build it was read from
+namespace FeetOfSkyrimCompat
+{
+	inline std::uint8_t* g_enabled = nullptr;
+	inline std::uint8_t  g_saved   = 1;
+	inline bool          g_held    = false;
+
+	inline std::uint8_t* Switch()
+	{
+		constexpr std::uint32_t  kStamp = 0x6A5971C6;
+		constexpr std::uint32_t  kSize  = 0x111000;
+		constexpr std::uintptr_t kRva   = 0xFBE40;
+		static bool looked = false;
+		if (std::exchange(looked, true))
+			return g_enabled;
+		const HMODULE module = GetModuleHandleW(L"FeetOfSkyrim.dll");
+		if (!module)
+			return nullptr;
+		const auto  base = reinterpret_cast<std::uintptr_t>(module);
+		const auto* nt   = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+		if (nt->FileHeader.TimeDateStamp != kStamp || nt->OptionalHeader.SizeOfImage != kSize) {
+			logger::info("Feet of Skyrim build {:#010x} isn't the one read, so its foot IK stays on in RaceMenu", nt->FileHeader.TimeDateStamp);
+			return nullptr;
+		}
+		auto* flag = reinterpret_cast<std::uint8_t*>(base + kRva);
+		if (*flag > 1) {
+			logger::warn("Feet of Skyrim's switch reads {:#x}, not a bool, so it's left alone", *flag);
+			return nullptr;
+		}
+		return g_enabled = flag;
+	}
+
+	inline void Hold(bool a_hold)
+	{
+		auto* flag = Switch();
+		if (!flag || a_hold == g_held)
+			return;
+		if (a_hold)
+			g_saved = std::exchange(*flag, std::uint8_t{ 0 });
+		else
+			*flag = g_saved;
+		g_held = a_hold;
+	}
+}

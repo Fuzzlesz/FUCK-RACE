@@ -69,6 +69,7 @@ void RaceWidget::Initialize()
 
 		if (name == RE::RaceSexMenu::MENU_NAME) {
 			widget->_isRaceMenuOpen = opening;
+			FeetOfSkyrimCompat::Hold(opening);
 			if (opening) {
 				widget->_wasActive = true;
 				if (auto ui = RE::UI::GetSingleton()) {
