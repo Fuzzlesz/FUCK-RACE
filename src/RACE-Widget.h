@@ -33,7 +33,8 @@ public:
 	// The reference images, which stay up over RaceMenu's part picker too, as a part's picked by looking at them
 	bool AreReferencesVisible() const { return !IsSystemMenuTakingInput() && !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
 
-	// The presets browser's own checkbox, on the replacement menu's presets tab whether or not the browser's on
+	// The presets browser's own checkbox, on the replacement menu's presets tab whether or not the browser's on. On a gamepad it's in the
+	// widget while the browser's on
 	bool IsPresetsToggleShown() const;
 
 	// Lock camera controls while the Done confirmation or name entry is up

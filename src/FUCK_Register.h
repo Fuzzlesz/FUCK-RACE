@@ -401,6 +401,19 @@ public:
 		_lastPos          = ImVec2(right - _lastSize.x, FUCK::Scale(CENTRE_Y) - _lastSize.y * 0.5f);
 		FUCK::SetWindowPos(_lastPos);
 
+		// RB takes the pad to it, as it does to the widget
+		const bool rbDown = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && FUCK::IsInputDown(RACE::Keys::kGP_RB);
+		if (rbDown && (!_wasRbDown || FUCK::IsWindowAppearing())) {
+			FUCK::SetWindowFocus();
+			_focusAsk = true;
+		}
+		_wasRbDown = rbDown;
+		if (_focusAsk && FUCK::IsWindowFocused(0)) {
+			FUCK::SetKeyboardFocusHere(0);
+			FUCK::SetNavCursorVisible(true);
+			_focusAsk = false;
+		}
+
 		FUCK::PushScale(RaceWidget::GetClusterScale());
 		auto* settings = RaceSettings::GetSingleton();
 		if (FUCK::Checkbox("$RACE_ReplaceOpenPresets"_T, &settings->widget.replaceOpenPresets, false, true))
@@ -422,9 +435,12 @@ public:
 		                   FUCK::WindowFlags::kIgnoreUserScale    |
 		                   FUCK::WindowFlags::kNoFocusOnAppearing ;
 
+		// The menu has uses of its own for RB, so it doesn't get the pad while it's held
+		if (FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad)
+			return FUCK::IsInputDown(RACE::Keys::kGP_RB) ? flags : flags | FUCK::WindowFlags::kPassInputToGame;
+
 		const ImVec2 mouse   = FUCK::GetMousePos();
-		const bool   hovered = FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad &&
-		                       mouse.x >= _lastPos.x && mouse.x <= _lastPos.x + _lastSize.x &&
+		const bool   hovered = mouse.x >= _lastPos.x && mouse.x <= _lastPos.x + _lastSize.x &&
 		                       mouse.y >= _lastPos.y && mouse.y <= _lastPos.y + _lastSize.y;
 		return hovered ? flags : flags | FUCK::WindowFlags::kPassInputToGame;
 	}
@@ -433,6 +449,8 @@ private:
 	static constexpr float INSET_X  = 65.0f;  // from the screen's right edge, at 1080p
 	static constexpr float CENTRE_Y = 90.0f;  // from its top edge
 
+	bool   _wasRbDown = false;
+	bool   _focusAsk  = false;
 	ImVec2 _lastPos{};
 	ImVec2 _lastSize{};
 };

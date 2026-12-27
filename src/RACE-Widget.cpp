@@ -510,7 +510,8 @@ bool RaceWidget::IsSystemMenuTakingInput() const
 
 bool RaceWidget::IsPresetsToggleShown() const
 {
-	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && OpenRaceMenuCompat::IsOnPresetsTab();
+	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && OpenRaceMenuCompat::IsOnPresetsTab() &&
+	       !(Prefs().replaceOpenPresets && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
 }
 
 bool RaceWidget::IsOpen() const
@@ -998,12 +999,17 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 
 void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow)
 {
+	const bool openMenu = OpenRaceMenuCompat::IsActive();
+
+	// The presets panel checkbox. OpenRaceMenu usually shows it in a separate window (RacePresetsToggleWindow)
+	const bool presetsBox = GetCurrentMode() == 1 && !_isFittingRoomOpen && SKEE64Compat::IsPresent() && (!openMenu || !IsPresetsToggleShown());
+
 	bool hasCam       = RaceCamera::GetSingleton()->IsCameraModified();
-	bool drawCheckbox = a_isRaceTab;
+	bool drawCheckbox = a_isRaceTab || presetsBox;
 
 	float hFov    = 0.0f;
 	float vFov    = 0.0f;
-	bool  drawFov = Prefs().showAdvanced && Prefs().showFov && !a_isRaceTab && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
+	bool  drawFov = Prefs().showAdvanced && Prefs().showFov && !drawCheckbox && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
 
 	if (!hasCam && !drawCheckbox && !drawFov) {
 		if (a_reserveRow) {
@@ -1019,7 +1025,10 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 
 	if (drawCheckbox) {
 		FUCK::SetCursorPos(ImVec2(a_rowStartX, rowY + FUCK::Scale(4.0f)));
-		if (FUCK::Checkbox("$RACE_HideRaceStats"_T, &Prefs().hideRaceStats, false)) {
+		if (presetsBox) {
+			if (FUCK::Checkbox("$RACE_ReplacePresets"_T, openMenu ? &Prefs().replaceOpenPresets : &Prefs().replacePresets, false))
+				SaveSettings();
+		} else if (FUCK::Checkbox("$RACE_HideRaceStats"_T, &Prefs().hideRaceStats, false)) {
 			SaveSettings();
 			ToggleRaceStats();
 		}
