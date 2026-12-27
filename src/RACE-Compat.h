@@ -173,6 +173,7 @@ namespace OpenRaceMenuCompat
 	inline std::atomic<bool> g_active{ false };
 	inline std::atomic<bool> g_panelOpen{ false };
 	inline std::atomic<bool> g_partsOpen{ false };
+	inline std::atomic<bool> g_colorOpen{ false };
 	inline std::atomic<bool> g_onPresets{ false };
 	inline bool              g_keepTab = false;  // while its own load puts the sliders back, which also goes to them
 	inline std::atomic<bool> g_takesEscape{ false };
@@ -182,6 +183,7 @@ namespace OpenRaceMenuCompat
 	// Its own presets tab, or anything it opens over its menu, e.g. its color picker
 	inline bool IsPanelOpen() { return g_panelOpen; }
 	inline bool IsPartsPanelOpen() { return g_partsOpen; }
+	inline bool IsColorOpen() { return g_colorOpen; }
 
 	// Its presets tab with nothing open over it, whichever browser is up
 	inline bool IsOnPresetsTab() { return g_onPresets; }
@@ -205,6 +207,7 @@ namespace OpenRaceMenuCompat
 		g_active      = false;
 		g_panelOpen   = false;
 		g_partsOpen   = false;
+		g_colorOpen   = false;
 		g_onPresets   = false;
 		g_takesEscape = false;
 	}
@@ -270,7 +273,9 @@ namespace OpenRaceMenuCompat
 
 		RE::GFxValue modal, kind;
 		const bool   hasModal = a_menu.GetMember("modal", &modal) && modal.IsObject();
-		g_partsOpen = hasModal && modal.GetMember("kind", &kind) && kind.IsString() && std::string_view(kind.GetString()) == "details";
+		const std::string_view opened = hasModal && modal.GetMember("kind", &kind) && kind.IsString() ? kind.GetString() : "";
+		g_partsOpen = opened == "details";
+		g_colorOpen = opened == "color";
 		g_onPresets = tab == 1 && !hasModal;
 		g_panelOpen = hasModal || (tab == 1 && !a_ownPresets);
 

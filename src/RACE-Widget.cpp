@@ -312,13 +312,14 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 			}
 			const int currentMode = GetCurrentMode();
 
-			// It has its own part and color panels, and none of the parts the rest of this looks for
 			if (isOpenRaceMenu) {
 				if (mode >= 0) {
 					InstallOpenRaceMenuHooks(a_menu->uiMovie.get(), openRaceMenu);
 					if (SKEE64Compat::IsPresent()) {
 						RacePresets::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), openRaceMenu);
 						RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), openRaceMenu, currentMode);
+						RaceColorPicker::GetSingleton()->InstallOpenHooks(a_menu->uiMovie.get(), openRaceMenu);
+						RaceColorPicker::GetSingleton()->OnAdvanceOpenMenu(openRaceMenu);
 					}
 				}
 				return;
@@ -514,6 +515,12 @@ bool RaceWidget::IsPresetsToggleShown() const
 	       !(Prefs().replaceOpenPresets && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
 }
 
+bool RaceWidget::IsColorsToggleShown() const
+{
+	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && SKEE64Compat::IsPresent() &&
+	       OpenRaceMenuCompat::IsColorOpen() && !(Prefs().replaceOpenColors && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
+}
+
 bool RaceWidget::IsOpen() const
 {
 	bool isActive = IsActive();
@@ -586,8 +593,10 @@ void RaceWidget::Draw()
 	bool showColor = RaceColorPicker::GetSingleton()->IsFieldOpen();
 	bool partColor = !showColor && RaceColorPicker::GetSingleton()->HasPartColor();
 
+	const bool openColor = OpenRaceMenuCompat::IsActive() && RaceColorPicker::GetSingleton()->IsStandingIn();
+
 	if (OpenRaceMenuCompat::IsActive()) {
-		_isMenuFaded      = OpenRaceMenuCompat::IsPanelOpen();
+		_isMenuFaded      = OpenRaceMenuCompat::IsPanelOpen() && !openColor;
 		_isPartsPanelOpen = OpenRaceMenuCompat::IsPartsPanelOpen();
 	} else {
 		_isMenuFaded      = hasMenu && !showColor && !partColor && IsModeSelectFaded(menuInstance);
@@ -672,14 +681,17 @@ void RaceWidget::Draw()
 	FUCK::BeginGroup();
 	if (_isFittingRoomOpen) {
 		DrawFittingRoomPanel();
-	} else if (showColor || partColor) {
+	} else if (showColor || partColor || openColor) {
 		// RB held gives the pad to the colour panel, as it does the main one. Only the window, as focusing the colour field would start
 		// typing into its first channel
 		(void)UpdateGamepadFocus();
 		const float equipIndent = GamepadEquipIndent(baseWidth);
 		if (equipIndent > 0.0f)
 			FUCK::Indent(equipIndent);
-		showColor ? RaceColorPicker::GetSingleton()->Draw(baseWidth) : RaceColorPicker::GetSingleton()->DrawPartColor(baseWidth);
+		if (openColor)
+			RaceColorPicker::GetSingleton()->DrawOpenColor(baseWidth);
+		else
+			showColor ? RaceColorPicker::GetSingleton()->Draw(baseWidth) : RaceColorPicker::GetSingleton()->DrawPartColor(baseWidth);
 		DrawCameraHelpMarkerSpace();
 		if (equipIndent > 0.0f)
 			FUCK::Unindent(equipIndent);

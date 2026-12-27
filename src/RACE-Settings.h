@@ -4,19 +4,20 @@
 
 struct WidgetSettings
 {
-	bool startFrozen       = false;
-	bool hideIdles         = false;
-	bool disableMirror     = false;
-	bool hideRaceStats     = false;
-	bool showInFittingRoom = true;
-	bool showAdvanced      = false;
-	bool showFov           = false;
+	bool startFrozen         = false;
+	bool hideIdles           = false;
+	bool disableMirror       = false;
+	bool hideRaceStats       = false;
+	bool showInFittingRoom   = true;
+	bool showAdvanced        = false;
+	bool showFov             = false;
 
 	// The presets browser, in place of RaceMenu's own panel
-	bool replacePresets     = true;
-	bool replaceOpenPresets = false;  // and in place of the replacement menu's (OpenRaceMenuCompat)
-	bool pairPresetHead     = true;
-	bool matchRaceSex       = true;  // switch to the preset's race and sex before loading it, where that's safe
+	bool  replacePresets     = true;
+	bool  replaceOpenPresets = false;  // and in place of the replacement menu's (OpenRaceMenuCompat)
+	bool  replaceOpenColors  = false;  // our color picker and swatches in place of the replacement menu's
+	bool  pairPresetHead     = true;
+	bool  matchRaceSex       = true;   // switch to the preset's race and sex before loading it, where that's safe
 };
 
 struct ColorSettings

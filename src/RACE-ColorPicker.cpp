@@ -1,4 +1,6 @@
 #include "RACE-ColorPicker.h"
+#include "RACE-Compat.h"
+#include "RACE-Inputs.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
@@ -394,6 +396,201 @@ void RaceColorPicker::DrawPartColor(float a_width)
 			DrawPalette(colors.recent, "##PartRecent", "$RACE_ColorRecent"_T, true);
 
 		FUCK::EndTable();
+	}
+}
+
+void RaceColorPicker::InstallOpenHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu)
+{
+	RE::GFxValue colors;
+	if (!a_menu.GetMember("colors", &colors) || !colors.IsObject() || colors.HasMember("FUCK_orig_onColorApply"))
+		return;
+
+	_standingIn = false;
+
+	// While ours stands in, only accept and cancel get through, as its other keys would move sliders that can't be seen
+	class InputHandler : public WrappedHandler
+	{
+	public:
+		using WrappedHandler::WrappedHandler;
+
+		void Call(Params& a_params) override
+		{
+			auto* picker = RaceColorPicker::GetSingleton();
+			if (!picker->IsStandingIn()) {
+				CallOriginal(a_params);
+				return;
+			}
+			if (a_params.retVal)
+				*a_params.retVal = RE::GFxValue(true);
+			if (a_params.argCount < 1 || FUCK::IsAnyItemActive())
+				return;
+
+			const auto text = [&](const char* a_name, RE::GFxValue& a_value) -> std::string_view {
+				return a_params.args[0].GetMember(a_name, &a_value) && a_value.IsString() ? a_value.GetString() : "";
+			};
+			RE::GFxValue value, nav, control;
+			if (text("value", value) != "keyDown")
+				return;
+
+			constexpr double KEY_TAB = 9.0, KEY_ENTER = 13.0, KEY_ESC = 27.0;
+
+			const double           code    = a_params.argCount > 1 && a_params.args[1].IsNumber() ? a_params.args[1].GetNumber() : 0.0;
+			const std::string_view navName = text("navEquivalent", nav);
+			if (code == KEY_TAB || code == KEY_ESC || navName == "tab" || navName == "escape" || navName == "gamepad_B" || navName == "escape-gamepad_B")
+				picker->_openAsk = OpenAsk::kCancel;
+			else if (code == KEY_ENTER || navName == "enter" || navName == "gamepad_A" || navName == "enter-gamepad_A" ||
+			         text("ormControl", control) == "Activate")
+				picker->_openAsk = OpenAsk::kAccept;
+		}
+	};
+
+	// Accepted colours for the recent row, whichever picker they came from
+	class ApplyHandler : public WrappedHandler
+	{
+	public:
+		using WrappedHandler::WrappedHandler;
+
+		void Call(Params& a_params) override
+		{
+			if (a_params.argCount > 0 && a_params.args[0].IsNumber()) {
+				auto*            picker = RaceColorPicker::GetSingleton();
+				std::scoped_lock lock(picker->_pendingLock);
+				picker->_acceptedArgb = ToArgb(a_params.args[0].GetNumber());
+			}
+			CallOriginal(a_params);
+		}
+	};
+
+	WrapMember<InputHandler>(a_movie, colors, "handleInput");
+	WrapMember<ApplyHandler>(a_movie, colors, "onColorApply");
+}
+
+void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
+{
+	std::optional<std::uint32_t> argb;
+	{
+		std::scoped_lock lock(_pendingLock);
+		argb = std::exchange(_pendingArgb, std::nullopt);
+	}
+	const auto ask = _openAsk.exchange(OpenAsk::kNone);
+
+	const bool open  = OpenRaceMenuCompat::IsColorOpen();
+	const bool stand = open && RaceSettings::GetSingleton()->widget.replaceOpenColors;
+
+	if (open) {
+		RE::GFxValue ui, host;
+		if (a_menu.GetMember("ui", &ui) && ui.GetMember("colorPickerHost", &host) && host.IsDisplayObject())
+			host.SetMember("_visible", RE::GFxValue(!stand));
+	}
+
+	// Its picker is a movie of its own, loaded each time
+	RE::GFxValue colors, view, ready;
+	_standingIn = stand && a_menu.GetMember("colors", &colors) && colors.IsObject() &&
+	              colors.Invoke("pickerView", &view, nullptr, 0) && view.IsObject() &&
+	              view.GetMember("ready", &ready) && ready.IsBool() && ready.GetBool();
+	if (!_standingIn) {
+		_openQueued.reset();
+		return;
+	}
+
+	RE::GFxValue tint, type;
+	_openNoAlpha = colors.GetMember("pickerTint", &tint) && tint.IsObject() && tint.GetMember("type", &type) && type.IsNumber() &&
+	               type.GetNumber() == TINT_TYPE_HAIR;
+
+	// Paced, as its own timer for a preview that comes too soon stalls while our picker's in use
+	if (argb)
+		_openQueued = argb;
+	const double now = FUCK::GetTime();
+	if (_openQueued && (ask == OpenAsk::kAccept || now - _openLastSend >= APPLY_INTERVAL)) {
+		RE::GFxValue args[2] = { ToNumber(*_openQueued), RE::GFxValue(false) };
+		view.Invoke("setColor", nullptr, args, 2);
+		view.Invoke("changed", nullptr, nullptr, 0);
+		_openLastSend = now;
+		_openQueued.reset();
+	}
+
+	RE::GFxValue color;
+	if (_openQueued)
+		_openArgb = *_openQueued;
+	else if (view.GetMember("color", &color) && color.IsNumber())
+		_openArgb = ToArgb(color.GetNumber());
+
+	if (ask != OpenAsk::kNone) {
+		view.Invoke(ask == OpenAsk::kAccept ? "apply" : "cancel", nullptr, nullptr, 0);
+		_standingIn = false;
+	}
+}
+
+void RaceColorPicker::DrawOpenColor(float a_width)
+{
+	namespace PanelKeys = RACE::Keys::Panels;
+
+	bool hasPending;
+	{
+		std::scoped_lock lock(_pendingLock);
+		hasPending = _pendingArgb.has_value();
+	}
+
+	const bool          noAlpha = _openNoAlpha;
+	const std::uint32_t argb    = _openArgb.load() | (noAlpha ? 0xFF000000 : 0);
+	if (!hasPending && _lastArgb != argb) {
+		UnpackArgb(argb, _rgba);
+		_lastArgb = argb;
+	}
+
+	// Taken before the field's drawn, or the Enter that ends typing would accept too
+	const bool wasEditing = FUCK::IsAnyItemActive();
+
+	if (FUCK::BeginTable("OpenColourWidthLocker", 1, FUCK::TableFlags::kSizingFixedFit, ImVec2(a_width, 0.0f))) {
+		FUCK::TableSetupColumn("ColourCol", FUCK::TableColumnFlags::kWidthFixed, a_width);
+		FUCK::TableNextRow();
+		FUCK::TableNextColumn();
+
+		FUCK::SeparatorText("$RACE_Color"_T);
+
+		int flags = ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf;
+		if (noAlpha)
+			flags |= ImGuiColorEditFlags_NoAlpha;
+		FUCK::SetNextItemWidth(-1.0f);
+		if (FUCK::ColorEdit4("##RaceOpenColor", _rgba, flags)) {
+			if (noAlpha)
+				_rgba[3] = 1.0f;
+			QueueColor(PackArgb(_rgba));
+		}
+
+		auto& colors = RaceSettings::GetSingleton()->color;
+		DrawPalette(colors.swatches, "##OpenSwatches", "$RACE_ColorSwatches"_T, noAlpha);
+		if (!colors.recent.Empty())
+			DrawPalette(colors.recent, "##OpenRecent", "$RACE_ColorRecent"_T, noAlpha);
+
+		FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));
+		const PanelKeys::Hint hints[] = {
+			{ "$RACE_PartsAccept"_T, PanelKeys::kAccept },
+			{ "$RACE_PartsCancel"_T, PanelKeys::kCancel },
+		};
+		const auto hinted = PanelKeys::DrawHintBar(hints, a_width, FUCK::Scale(12.0f), _openHintScale);
+		if (hinted.clicked == 0)
+			_openAsk = OpenAsk::kAccept;
+		else if (hinted.clicked == 1)
+			_openAsk = OpenAsk::kCancel;
+
+		// RB has the pad here, so the checkbox to go back to the menu's own is too
+		if (FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad) {
+			auto* settings = RaceSettings::GetSingleton();
+			if (FUCK::Checkbox("$RACE_ReplaceOpenColors"_T, &settings->widget.replaceOpenColors, false))
+				settings->Save();
+		}
+
+		FUCK::EndTable();
+	}
+
+	// With the mouse over the widget its keys don't reach the menu, so they're read here
+	if (!wasEditing && !FUCK::IsAnyItemActive() && !FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup) &&
+		FUCK::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows)) {
+		if (FUCK::IsKeyPressed(PanelKeys::kAccept.keyboardEvent, false) || FUCK::IsKeyPressed(ImGuiKey_Enter, false))
+			_openAsk = OpenAsk::kAccept;
+		else if (FUCK::IsKeyPressed(PanelKeys::kCancel.keyboardEvent, false) || FUCK::IsKeyPressed(ImGuiKey_Escape, false))
+			_openAsk = OpenAsk::kCancel;
 	}
 }
 

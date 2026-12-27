@@ -1,4 +1,5 @@
 #include "RACE-Camera.h"
+#include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
 #include "RACE-Inputs.h"
 #include "RACE-PartPicker.h"
@@ -634,7 +635,8 @@ void RaceCamera::OnCameraUpdate(FUCK::CameraControlState& a_state, float)
 	a_state.mouseLocked    = _wireframeLock.load();
 	// The Sculpt tab uses the gamepad for its own controls, as does the part picker for its list. The mouse and keyboard keep the camera
 	// beside the picker, as its controls are held behind Ctrl and the middle button, apart from the list's
-	a_state.gamepadBlocked = widget->IsOnSculptTab() || RacePartPicker::GetSingleton()->IsOpen() || OpenRaceMenuCompat::IsPanelOpen();
+	a_state.gamepadBlocked = widget->IsOnSculptTab() || RacePartPicker::GetSingleton()->IsOpen() ||
+	                         (OpenRaceMenuCompat::IsPanelOpen() && !RaceColorPicker::GetSingleton()->IsStandingIn());
 	a_state.uiShown        = widget->IsVisible();
 
 	SyncQuickZoomButton();

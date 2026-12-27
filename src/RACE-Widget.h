@@ -37,6 +37,9 @@ public:
 	// widget while the browser's on
 	bool IsPresetsToggleShown() const;
 
+	// The color picker's, in the same place while either picker's open. On a gamepad it's under ours while that's on
+	bool IsColorsToggleShown() const;
+
 	// Lock camera controls while the Done confirmation or name entry is up
 	bool IsCameraInputLocked() const { return _isConfirmingDone || _isNameEntry; }
 

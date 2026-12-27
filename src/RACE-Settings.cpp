@@ -19,17 +19,18 @@ namespace
 
 	// The widget settings and their INI keys. Defaults come from WidgetSettings, and only values that differ are written
 	const FUCK::INI::Fields<WidgetSettings> kWidgetFields{ kWidgetSection, {
-		{ "StartFrozen",       &WidgetSettings::startFrozen       },
-		{ "HideIdles",         &WidgetSettings::hideIdles         },
-		{ "DisableMirror",     &WidgetSettings::disableMirror     },
-		{ "HideRaceStats",     &WidgetSettings::hideRaceStats     },
-		{ "ShowInFittingRoom", &WidgetSettings::showInFittingRoom },
-		{ "ShowAdvanced",      &WidgetSettings::showAdvanced      },
-		{ "ShowFov",           &WidgetSettings::showFov           },
-		{ "ReplacePresets",    &WidgetSettings::replacePresets    },
+		{ "StartFrozen",        &WidgetSettings::startFrozen        },
+		{ "HideIdles",          &WidgetSettings::hideIdles          },
+		{ "DisableMirror",      &WidgetSettings::disableMirror      },
+		{ "HideRaceStats",      &WidgetSettings::hideRaceStats      },
+		{ "ShowInFittingRoom",  &WidgetSettings::showInFittingRoom  },
+		{ "ShowAdvanced",       &WidgetSettings::showAdvanced       },
+		{ "ShowFov",            &WidgetSettings::showFov            },
+		{ "ReplacePresets",     &WidgetSettings::replacePresets     },
 		{ "ReplaceOpenPresets", &WidgetSettings::replaceOpenPresets },
-		{ "PairPresetHead",    &WidgetSettings::pairPresetHead   },
-		{ "MatchRaceSex",      &WidgetSettings::matchRaceSex      },
+		{ "ReplaceOpenColors",  &WidgetSettings::replaceOpenColors  },
+		{ "PairPresetHead",     &WidgetSettings::pairPresetHead     },
+		{ "MatchRaceSex",       &WidgetSettings::matchRaceSex       },
 	} };
 }
 

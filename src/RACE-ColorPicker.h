@@ -22,6 +22,13 @@ public:
 	bool HasPartColor() const { return _partTint.load() >= 0.0; }
 	void DrawPartColor(float a_width);
 
+	// The replacement menu's picker (OpenRaceMenuCompat). It stays open but hidden while ours stands in, so its own preview, accept,
+	// and cancel still do the work
+	void InstallOpenHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
+	void OnAdvanceOpenMenu(RE::GFxValue& a_menu);
+	bool IsStandingIn() const { return _standingIn; }
+	void DrawOpenColor(float a_width);
+
 private:
 	bool GetOpenField(RE::GFxValue& a_colorField) const;
 	void SyncFromField(RE::GFxValue& a_colorSelector);
@@ -48,6 +55,21 @@ private:
 	std::optional<std::uint32_t> _partQueued;         // waiting out the pace RaceMenu sends at
 	std::optional<std::uint32_t> _partSent;           // the last sent, kept in recent as the picker closes
 	double                       _partLastSend = 0.0;
+
+	enum class OpenAsk
+	{
+		kNone,
+		kAccept,
+		kCancel
+	};
+
+	std::atomic<bool>            _standingIn{ false };
+	std::atomic<std::uint32_t>   _openArgb{ 0 };
+	std::atomic<bool>            _openNoAlpha{ false };
+	std::atomic<OpenAsk>         _openAsk{ OpenAsk::kNone };
+	std::optional<std::uint32_t> _openQueued;
+	double                       _openLastSend  = 0.0;
+	float                        _openHintScale = 1.0f;
 
 	// A tint chosen by one slider and coloured by another. Changing texture applies the game's
 	// default colour, so we resend ours and keep the swatch on it

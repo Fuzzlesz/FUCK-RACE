@@ -386,7 +386,7 @@ private:
 	ImVec2 _lastSize{};
 };
 
-// A checkbox by itself above the replacement menu's preset preview, to swap its presets browser for ours and back
+// A checkbox by itself above the replacement menu's preset preview or color picker, to swap its own for ours and back
 class RacePresetsToggleWindow : public FUCK::IWindow, public REX::Singleton<RacePresetsToggleWindow>
 {
 public:
@@ -415,13 +415,18 @@ public:
 		}
 
 		FUCK::PushScale(RaceWidget::GetClusterScale());
-		auto* settings = RaceSettings::GetSingleton();
-		if (FUCK::Checkbox("$RACE_ReplaceOpenPresets"_T, &settings->widget.replaceOpenPresets, false, true))
+		auto*      settings = RaceSettings::GetSingleton();
+		const bool colors   = RaceWidget::GetSingleton()->IsColorsToggleShown();
+		if (colors ? FUCK::Checkbox("$RACE_ReplaceOpenColors"_T, &settings->widget.replaceOpenColors, false, true) :
+		             FUCK::Checkbox("$RACE_ReplaceOpenPresets"_T, &settings->widget.replaceOpenPresets, false, true))
 			settings->Save();
 		FUCK::PopScale();
 	}
 
-	bool IsOpen() const override { return RaceWidget::GetSingleton()->IsPresetsToggleShown(); }
+	bool IsOpen() const override
+	{
+		return RaceWidget::GetSingleton()->IsPresetsToggleShown() || RaceWidget::GetSingleton()->IsColorsToggleShown();
+	}
 	void SetOpen(bool) override {}
 
 	FUCK::WindowFlags GetFlags() const override
