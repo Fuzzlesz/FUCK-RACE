@@ -62,8 +62,15 @@ namespace
 		auto         movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
 		RE::GFxValue itemList, root, bounds, xMax;
 
+		const auto getList = [&] {
+			if (!OpenRaceMenuCompat::IsActive())
+				return GetMenuMember("itemList", itemList);
+			RE::GFxValue settings;
+			return GetMenuMember("settings", settings) && settings.IsObject() && settings.GetMember("background", &itemList);
+		};
+
 		// The slider list itself, as racePanel's bounds also include the hidden category tabs and come out far too wide
-		if (movie && GetMenuMember("itemList", itemList) && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
+		if (movie && getList() && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
 			itemList.Invoke("getBounds", &bounds, &root, 1);
 			if (bounds.IsObject() && bounds.GetMember("xMax", &xMax) && xMax.IsNumber()) {
 				const float edge = FUCK::TranslateScaleformToScreen(static_cast<float>(xMax.GetNumber()), 0.0f).x;
@@ -106,6 +113,10 @@ void RaceCamera::MeasureSliderPanelEdge()
 bool RaceCamera::IsMouseOverWireframe() const
 {
 	auto widget = RaceWidget::GetSingleton();
+	if (OpenRaceMenuCompat::IsActive()) {
+		return OpenRaceMenuCompat::IsMouseOverUI(widget->GetCachedMenuMovie());
+	}
+
 	if (!widget->IsVisible() || !widget->IsOnSculptTab()) {
 		return false;
 	}
@@ -607,7 +618,7 @@ void RaceCamera::OnCameraUpdate(FUCK::CameraControlState& a_state, float)
 	auto widget = RaceWidget::GetSingleton();
 
 	bool isLocked    = widget->IsCameraInputLocked();
-	bool isCameraTab = SKEE64Compat::IsPresent() && widget->IsOnCameraTab();
+	bool isCameraTab = SKEE64Compat::IsPresent() && widget->IsOnCameraTab() && !OpenRaceMenuCompat::IsPanelOpen();
 
 	UpdateWireframeLock();
 	if (isLocked) {
@@ -623,7 +634,7 @@ void RaceCamera::OnCameraUpdate(FUCK::CameraControlState& a_state, float)
 	a_state.mouseLocked    = _wireframeLock.load();
 	// The Sculpt tab uses the gamepad for its own controls, as does the part picker for its list. The mouse and keyboard keep the camera
 	// beside the picker, as its controls are held behind Ctrl and the middle button, apart from the list's
-	a_state.gamepadBlocked = widget->IsOnSculptTab() || RacePartPicker::GetSingleton()->IsOpen();
+	a_state.gamepadBlocked = widget->IsOnSculptTab() || RacePartPicker::GetSingleton()->IsOpen() || OpenRaceMenuCompat::IsPanelOpen();
 	a_state.uiShown        = widget->IsVisible();
 
 	SyncQuickZoomButton();
@@ -642,6 +653,16 @@ void RaceCamera::SyncQuickZoomButton()
 	auto         widget = RaceWidget::GetSingleton();
 	auto         movie  = widget->GetCachedMenuMovie();
 	RE::GFxValue menuInstance, bPlayerZoom;
+	if (OpenRaceMenuCompat::IsActive()) {
+		// Only shown on its camera tab, as Body or Face
+		RE::GFxValue camera;
+		if (OpenRaceMenuCompat::GetCamera(movie, camera)) {
+			camera.SetMember("zoomed", RE::GFxValue(!framed));
+			if (widget->IsOnCameraTab())
+				camera.Invoke("render", nullptr, nullptr, 0);
+		}
+		return;
+	}
 	if (movie && widget->GetMenuInstance(movie, menuInstance) && menuInstance.GetMember("bPlayerZoom", &bPlayerZoom) && bPlayerZoom.GetBool() != framed) {
 		menuInstance.SetMember("bPlayerZoom", RE::GFxValue(framed));
 		menuInstance.Invoke("updateBottomBar", nullptr, nullptr, 0);
@@ -650,8 +671,10 @@ void RaceCamera::SyncQuickZoomButton()
 
 void RaceCamera::UpdateWireframeLock()
 {
-	const auto* widget = RaceWidget::GetSingleton();
-	if (!widget->IsOnSculptTab() || !widget->IsVisible()) {
+	const auto* widget    = RaceWidget::GetSingleton();
+	const bool  canBeOver = OpenRaceMenuCompat::IsActive() ? widget->IsOnSculptTab() || OpenRaceMenuCompat::IsPanelOpen() :
+	                                                         widget->IsOnSculptTab() && widget->IsVisible();
+	if (!canBeOver) {
 		_wireframeLock     = false;
 		_wireframeDragging = false;
 		_wireframeReleased = false;
@@ -679,12 +702,20 @@ void RaceCamera::SyncCameraTab()
 
 	// Mirror our modifier state onto the Camera Editor's bottom bar toggle
 	// (LB on gamepad, Alt on keyboard), so its prompts match what the keys do
-	RE::GFxValue cameraEditor;
-	if (GetCameraEditor(cameraEditor)) {
+	const bool   desiredSecondary = isGamepad ? lbDown : altDown;
+	auto*        movie            = RaceWidget::GetSingleton()->GetCachedMenuMovie();
+	RE::GFxValue cameraEditor, openRaceMenu;
+	if (OpenRaceMenuCompat::IsActive()) {
+		RE::GFxValue secondary;
+		if (OpenRaceMenuCompat::GetMenu(movie, openRaceMenu) && OpenRaceMenuCompat::GetCamera(movie, cameraEditor) &&
+			cameraEditor.GetMember("secondary", &secondary) && (secondary.IsBool() && secondary.GetBool()) != desiredSecondary) {
+			cameraEditor.SetMember("secondary", RE::GFxValue(desiredSecondary));
+			openRaceMenu.Invoke("bottomHints", nullptr, nullptr, 0);
+		}
+	} else if (GetCameraEditor(cameraEditor)) {
 		RE::GFxValue secVal;
 		cameraEditor.GetMember("_secondary", &secVal);
 
-		bool desiredSecondary = isGamepad ? lbDown : altDown;
 		if (secVal.GetBool() != desiredSecondary) {
 			cameraEditor.SetMember("_secondary", RE::GFxValue(desiredSecondary));
 			cameraEditor.Invoke("updateBottomBar", nullptr, nullptr, 0);
@@ -756,8 +787,12 @@ void RaceCamera::SetCameraTabRate(float a_rate)
 {
 	_cameraRate = a_rate;
 
-	RE::GFxValue cameraEditor;
-	if (GetCameraEditor(cameraEditor)) {
+	// The rate's in RaceMenu's bottom bar, and the replacement menu only has its status line for it
+	auto*        movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
+	RE::GFxValue cameraEditor, openRaceMenu;
+	if (OpenRaceMenuCompat::GetMenu(movie, openRaceMenu)) {
+		OpenRaceMenuCompat::SetStatus(movie, openRaceMenu, std::format("Rate {:.0f}", _cameraRate));
+	} else if (GetCameraEditor(cameraEditor)) {
 		cameraEditor.SetMember("movementRate", RE::GFxValue(_cameraRate));
 		cameraEditor.Invoke("updateBottomBar", nullptr, nullptr, 0);
 	}

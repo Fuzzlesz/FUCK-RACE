@@ -84,9 +84,13 @@ namespace Hooks
 	{
 		stl::write_vfunc<SetFormEditorID>(RE::TESIdleForm::VTABLE[0]);
 		stl::write_vfunc<RaceSexMenu_AdvanceMovie>(RE::VTABLE_RaceSexMenu[0]);
-		if (!REL::Module::IsVR()) {
-			stl::write_vfunc<RaceSexCamera_Update>(RE::VTABLE_RaceSexCamera[0]);
+		if (!REL::Module::IsVR())
 			stl::write_vfunc<CursorMenu_ProcessMessage>(RE::CursorMenu::VTABLE[0]);
-		}
+	}
+
+	void InstallLate()
+	{
+		if (!REL::Module::IsVR())
+			stl::write_vfunc<RaceSexCamera_Update>(RE::VTABLE_RaceSexCamera[0]);
 	}
 }

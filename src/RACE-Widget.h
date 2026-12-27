@@ -33,6 +33,9 @@ public:
 	// The reference images, which stay up over RaceMenu's part picker too, as a part's picked by looking at them
 	bool AreReferencesVisible() const { return !IsSystemMenuTakingInput() && !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
 
+	// The presets browser's own checkbox, on the replacement menu's presets tab whether or not the browser's on
+	bool IsPresetsToggleShown() const;
+
 	// Lock camera controls while the Done confirmation or name entry is up
 	bool IsCameraInputLocked() const { return _isConfirmingDone || _isNameEntry; }
 
@@ -71,12 +74,17 @@ public:
 	bool IsWireframeFrozen() const { return _freezeWireframe; }
 	bool IsRaceStatsHidden() const;
 
+	// RaceMenu's face light, or nothing when its menu doesn't say
+	std::optional<bool> IsFaceLightOn() const;
+	void                ToggleFaceLight();
+
 	bool HasOpenPanels() const { return _showSettings || _showLightSettings; }
 	void CloseSettings();
 	void ToggleRaceStats();
 
 private:
 	void SaveSettings();
+	bool GetFaceLightOwner(RE::GFxValue& a_out) const;
 	void ApplyMirrorLock();
 	void UpdateNameEntryLock(const RE::GFxValue& a_menuInstance);
 

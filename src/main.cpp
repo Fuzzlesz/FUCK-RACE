@@ -61,6 +61,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 				SKEE64Compat::Detect();
 				ShowRaceMenuNGCompat::Detect();
 				FUCK_Register::Install();
+				SKSE::GetTaskInterface()->AddTask([] { Hooks::InstallLate(); });
 			} else {
 				SKSE::log::error("FUCK.dll not found or version mismatch. Tool disabled.");
 			}

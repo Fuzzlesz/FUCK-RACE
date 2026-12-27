@@ -116,7 +116,10 @@ bool RaceWidget::DrawGeneralSettings()
 	}
 
 	if (SKEE64Compat::IsPresent()) {
-		changed |= FUCK::Checkbox("$RACE_ReplacePresets"_T, &prefs.replacePresets, true, true);
+		if (OpenRaceMenuCompat::IsActive())
+			changed |= FUCK::Checkbox("$RACE_ReplaceOpenPresets"_T, &prefs.replaceOpenPresets, true, true);
+		else
+			changed |= FUCK::Checkbox("$RACE_ReplacePresets"_T, &prefs.replacePresets, true, true);
 	}
 
 	FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));

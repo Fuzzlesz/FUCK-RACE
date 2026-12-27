@@ -2,6 +2,7 @@
 
 #include "RACE-Anims.h"
 #include "RACE-Camera.h"
+#include "RACE-Compat.h"
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
@@ -71,7 +72,10 @@ public:
 
 			auto* equip = RaceEquipManager::GetSingleton();
 			auto* light = RaceLightManager::GetSingleton();
-			if (equip->IsWindowOpen() || light->IsWindowOpen() || widget->HasOpenPanels()) {
+			const bool hasPanels = equip->IsWindowOpen() || light->IsWindowOpen() || widget->HasOpenPanels();
+			if (!hasPanels && escape && OpenRaceMenuCompat::TakesEscape())
+				continue;
+			if (hasPanels) {
 				equip->SetWindowOpen(false);
 				light->SetWindowOpen(false);
 				widget->CloseSettings();
@@ -382,6 +386,57 @@ private:
 	ImVec2 _lastSize{};
 };
 
+// A checkbox by itself above the replacement menu's preset preview, to swap its presets browser for ours and back
+class RacePresetsToggleWindow : public FUCK::IWindow, public REX::Singleton<RacePresetsToggleWindow>
+{
+public:
+	const char* Id() const override { return "RACE_PresetsToggle"; }
+	const char* Title() const override { return "$RACE_ReplaceOpenPresets"_T; }
+
+	void Draw() override
+	{
+		// Its right edge in line with the preview's, centred between the tabs and the preview
+		const float right = FUCK::GetDisplaySize().x - FUCK::Scale(INSET_X);
+		_lastSize         = FUCK::GetWindowSize();
+		_lastPos          = ImVec2(right - _lastSize.x, FUCK::Scale(CENTRE_Y) - _lastSize.y * 0.5f);
+		FUCK::SetWindowPos(_lastPos);
+
+		FUCK::PushScale(RaceWidget::GetClusterScale());
+		auto* settings = RaceSettings::GetSingleton();
+		if (FUCK::Checkbox("$RACE_ReplaceOpenPresets"_T, &settings->widget.replaceOpenPresets, false, true))
+			settings->Save();
+		FUCK::PopScale();
+	}
+
+	bool IsOpen() const override { return RaceWidget::GetSingleton()->IsPresetsToggleShown(); }
+	void SetOpen(bool) override {}
+
+	FUCK::WindowFlags GetFlags() const override
+	{
+		const auto flags = FUCK::WindowFlags::kNoDecoration       |
+		                   FUCK::WindowFlags::kNoBackground       |
+		                   FUCK::WindowFlags::kAutoResize         |
+		                   FUCK::WindowFlags::kNoResize           |
+		                   FUCK::WindowFlags::kNoMove             |
+		                   FUCK::WindowFlags::kCustomPosition     |
+		                   FUCK::WindowFlags::kIgnoreUserScale    |
+		                   FUCK::WindowFlags::kNoFocusOnAppearing ;
+
+		const ImVec2 mouse   = FUCK::GetMousePos();
+		const bool   hovered = FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad &&
+		                       mouse.x >= _lastPos.x && mouse.x <= _lastPos.x + _lastSize.x &&
+		                       mouse.y >= _lastPos.y && mouse.y <= _lastPos.y + _lastSize.y;
+		return hovered ? flags : flags | FUCK::WindowFlags::kPassInputToGame;
+	}
+
+private:
+	static constexpr float INSET_X  = 65.0f;  // from the screen's right edge, at 1080p
+	static constexpr float CENTRE_Y = 90.0f;  // from its top edge
+
+	ImVec2 _lastPos{};
+	ImVec2 _lastSize{};
+};
+
 // The part picker, docked where RaceMenu's slider list is, as the Presets panel is. It takes all input while it's up, as RaceMenu's
 // own parts panel does, so the list beneath can't move and Esc doesn't reach RaceMenu
 class RacePartPickerWindow : public FUCK::IWindow, public REX::Singleton<RacePartPickerWindow>
@@ -458,6 +513,7 @@ namespace FUCK_Register
 		FUCK::RegisterWindow(RaceEquipWindow::GetSingleton());
 		FUCK::RegisterWindow(RaceLightWindow::GetSingleton());
 		FUCK::RegisterWindow(RacePresetsWindow::GetSingleton());
+		FUCK::RegisterWindow(RacePresetsToggleWindow::GetSingleton());
 		FUCK::RegisterWindow(RacePartPickerWindow::GetSingleton());
 	}
 }

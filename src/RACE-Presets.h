@@ -46,7 +46,8 @@ private:
 		std::int64_t headTime       = 0;      // the paired export's write time
 		bool         hasPortrait    = false;
 		bool         portraitFailed = false;
-		bool         damaged        = false;  // the file can't be read: empty, or not a preset
+		bool         damaged        = false;  // the file can't be read: empty, or not a preset. Also set for a broken morph below
+		std::string  brokenMorph;             // a head part's morph file that isn't a FaceGen morph, which would crash the game on a load
 		bool         crashed        = false;  // the game went down while its portrait was being made, so portraits skip it until it's retried
 		bool         bodyRead       = false;  // its race and sex read from the file, as a host does without RaceMenu's reader
 
@@ -164,6 +165,7 @@ private:
 	SwitchResult StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch);
 	Body BodyOf(const std::string& a_rel);
 	SwitchResult StepLoad(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PendingLoad& a_load);
+	SwitchResult StepOpenLoad(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, PendingLoad& a_load);
 
 	bool SavePreset(RE::GFxMovieView* a_movie, const std::string& a_name);
 
@@ -188,6 +190,7 @@ private:
 	void KeepPortraitVersion();  // with the lock held
 	void StepPortraits();
 	void StepCopy(Copy& a_copy);                           // with the lock held
+	bool HeadBuilding() const;                             // with the lock held
 	void FinishCopy(Copy& a_copy, const char* a_failure);  // with the lock held
 	bool PlaceCopy(Copy& a_copy, const Entry& a_entry);
 	void RemoveCopy(Copy& a_copy);
@@ -201,6 +204,7 @@ private:
 	void DrawFooter();
 	void FinishHeadImport(bool a_keepEditor = false);
 	void UpdatePresetFraming();
+	void StartPresetFraming();  // the head's changed, so the camera settles on the new one
 	bool AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_mode);
 
 	Entry*      Find(const std::string& a_rel);
@@ -290,6 +294,8 @@ private:
 	std::atomic<int>    _lastMode{ -1 };
 	std::atomic<double> _onTabAt{ -100.0 };          // when the Presets tab was last stepped onto, steady seconds
 	bool                _lastReplace       = false;
+	bool                _openLoading       = false;  // the replacement menu's own browser is loading one
+	bool                _openPartsHidden   = false;  // the replacement menu's bottom bar, out of the way while the window's up
 	float               _footerHeight      = 0.0f;
 	float               _matchRaceSexWidth = 0.0f;
 	float               _actionScale       = 1.0f;   // the footer's buttons after Apply, under 1 when they don't fit (DrawHintBar)

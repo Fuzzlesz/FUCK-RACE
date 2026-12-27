@@ -13,9 +13,10 @@ struct WidgetSettings
 	bool showFov           = false;
 
 	// The presets browser, in place of RaceMenu's own panel
-	bool  replacePresets = true;
-	bool  pairPresetHead = true;
-	bool  matchRaceSex   = true;  // switch to the preset's race and sex before loading it, where that's safe
+	bool replacePresets     = true;
+	bool replaceOpenPresets = false;  // and in place of the replacement menu's (OpenRaceMenuCompat)
+	bool pairPresetHead     = true;
+	bool matchRaceSex       = true;  // switch to the preset's race and sex before loading it, where that's safe
 };
 
 struct ColorSettings
