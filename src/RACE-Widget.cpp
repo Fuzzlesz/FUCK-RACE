@@ -180,6 +180,51 @@ namespace
 			a_menu.Invoke("bottomHints", nullptr, nullptr, 0);
 		}
 
+		// Its race list without the description and skills, and as long as its other lists
+		class RaceRowsHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				constexpr double MAX_ROWS = 20.0;
+
+				if (!a_params.thisPtr)
+					return;
+				if (a_params.retVal && a_params.argCount > 0 && a_params.args[0].IsNumber() && RaceWidget::GetSingleton()->IsRaceStatsHidden() &&
+					OpenRaceMenuCompat::IsRaceList(*a_params.thisPtr))
+					*a_params.retVal = RE::GFxValue(std::clamp(a_params.args[0].GetNumber(), 1.0, MAX_ROWS));
+				else
+					a_params.thisPtr->Invoke("FUCK_origRaceRowCount", a_params.retVal, a_params.args, a_params.argCount);
+			}
+		};
+		class RaceDescriptionHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				if (!a_params.thisPtr)
+					return;
+				if (a_params.argCount > 1 && RaceWidget::GetSingleton()->IsRaceStatsHidden() && OpenRaceMenuCompat::IsRaceList(*a_params.thisPtr)) {
+					RE::GFxValue args[2];  // no race, which hides them
+					args[0].SetUndefined();
+					args[1] = a_params.args[1];
+					a_params.thisPtr->Invoke("FUCK_origRenderRaceDescription", a_params.retVal, args, 2);
+				} else {
+					a_params.thisPtr->Invoke("FUCK_origRenderRaceDescription", a_params.retVal, a_params.args, a_params.argCount);
+				}
+			}
+		};
+		const auto wrap = [&](const char* a_method, const char* a_kept, RE::GFxFunctionHandler* a_handler) {
+			RE::GFxValue function, kept;
+			a_movie->CreateFunction(&function, a_handler);
+			if (a_menu.GetMember(a_method, &kept) && kept.IsObject() && a_menu.SetMember(a_kept, kept))
+				a_menu.SetMember(a_method, function);
+		};
+		wrap("raceRowCount", "FUCK_origRaceRowCount", new RaceRowsHandler());
+		wrap("renderRaceDescription", "FUCK_origRenderRaceDescription", new RaceDescriptionHandler());
+		if (RaceWidget::GetSingleton()->IsRaceStatsHidden())
+			a_menu.Invoke("refresh", nullptr, nullptr, 0);
+
 		a_menu.SetMember("FUCK_HooksApplied", RE::GFxValue(true));
 	}
 }
@@ -556,10 +601,12 @@ bool RaceWidget::IsOpen() const
 
 bool RaceWidget::IsOnRaceTab() const
 {
-	if (GetCurrentMode() != 0 || !_cachedRaceMenuMovie || OpenRaceMenuCompat::IsActive())
+	if (GetCurrentMode() != 0 || !_cachedRaceMenuMovie)
 		return false;
 
 	RE::GFxValue menuInstance;
+	if (OpenRaceMenuCompat::IsActive())
+		return OpenRaceMenuCompat::GetMenu(_cachedRaceMenuMovie, menuInstance) && OpenRaceMenuCompat::IsRaceList(menuInstance);
 	if (GetMenuInstance(_cachedRaceMenuMovie, menuInstance)) {
 		RE::GFxValue categoryList, selectedEntry, filterFlag;
 		if (menuInstance.GetMember("categoryList", &categoryList) &&
@@ -1354,6 +1401,11 @@ void RaceWidget::ToggleRaceStats()
 		return;
 
 	RE::GFxValue menuInstance;
+	if (OpenRaceMenuCompat::IsActive()) {
+		if (OpenRaceMenuCompat::GetMenu(_cachedRaceMenuMovie, menuInstance))
+			menuInstance.Invoke("refresh", nullptr, nullptr, 0);
+		return;
+	}
 	if (GetMenuInstance(_cachedRaceMenuMovie, menuInstance)) {
 		RE::GFxValue itemList;
 		if (menuInstance.GetMember("itemList", &itemList) && itemList.IsObject()) {

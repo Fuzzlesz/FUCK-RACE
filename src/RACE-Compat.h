@@ -236,6 +236,14 @@ namespace OpenRaceMenuCompat
 		return bridge.Invoke("event", nullptr, args, 3);
 	}
 
+	// Whether its list is of races, with the description and skills under it
+	inline bool IsRaceList(RE::GFxValue& a_menu)
+	{
+		RE::GFxValue model, category;
+		return a_menu.GetMember("model", &model) && model.IsObject() && model.GetMember("category", &category) && category.IsString() &&
+		       std::string_view(category.GetString()) == "race";
+	}
+
 	// Calls a method of one of its parts, e.g. its colors
 	inline bool CallPart(RE::GFxValue& a_menu, const char* a_part, const char* a_method, const RE::GFxValue* a_args = nullptr, std::uint32_t a_count = 0)
 	{
