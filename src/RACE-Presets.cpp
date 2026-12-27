@@ -1038,6 +1038,38 @@ namespace
 	}
 }
 
+namespace
+{
+	// Shows or hides RaceMenu's presets panel at once. Its own fade freezes partway while the mouse is over one of our windows, as that
+	// pauses the menu
+	void ShowPresetEditor(RE::GFxMovieView* a_movie, RE::GFxValue& a_editor, bool a_show)
+	{
+		RE::GFxValue show(true);  // our handler on it turns this off while ours stands in
+		a_editor.Invoke("ShowAll", nullptr, &show, 1);
+
+		RE::GFxValue tweens;
+		if (!a_movie->GetVariable(&tweens, "_global.com.greensock.TweenLite") || !tweens.IsObject())
+			return;
+
+		const auto finish = [&](RE::GFxValue& a_clip, const char* a_axis, const char* a_place) {
+			if (!a_clip.IsDisplayObject())
+				return;
+			tweens.Invoke("killTweensOf", nullptr, &a_clip, 1);
+			RE::GFxValue place;
+			if (a_axis && a_editor.GetMember(a_place, &place) && place.IsNumber())
+				a_clip.SetMember(a_axis, place);
+			a_clip.SetMember("_alpha", RE::GFxValue(a_show ? 100.0 : 0.0));
+			a_clip.SetMember("_visible", RE::GFxValue(a_show));
+		};
+		RE::GFxValue panel, bar;
+		a_editor.GetMember("presetPanel", &panel);
+		a_editor.GetMember("bottomBar", &bar);
+		finish(panel, "_x", a_show ? "_panelX" : "ITEMLIST_HIDDEN_X");
+		finish(bar, "_y", a_show ? "BOTTOMBAR_SHOWN_Y" : "BOTTOMBAR_HIDDEN_Y");
+		finish(a_editor, nullptr, nullptr);
+	}
+}
+
 bool RacePresets::IsOnTab() const
 {
 	// Out of the console's way, as FUCK's windows draw over the game's menus
@@ -1714,8 +1746,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 			if (a_mode == 1)
 				OpenRaceMenuCompat::CallPart(a_menuInstance, "presetBrowser", replace ? "close" : "open");
 		} else if (a_mode == 1 && a_menuInstance.GetMember("presetEditor", &presetEditor)) {
-			RE::GFxValue show(true);
-			presetEditor.Invoke("ShowAll", nullptr, &show, 1);
+			ShowPresetEditor(a_movie, presetEditor, !replace);
 		}
 	}
 
