@@ -123,8 +123,9 @@ private:
 	bool _freezeWireframe = false;
 	std::atomic<bool> _mirrorAsk{ false };
 
+	float _tuckedRowGap = 0.0f;  // the gap FUCK left above a checkbox last frame
+
 	// The sculpt tab's checkboxes, as FUCK laid them out last frame (see DrawTuckedCheckbox)
-	float _tuckedRowGap   = 0.0f;
 	float _mirrorRowWidth = 0.0f;
 	float _freezeRowWidth = 0.0f;
 	float _playbackRowY   = 0.0f;  // the buttons' row on the main tabs, as last drawn

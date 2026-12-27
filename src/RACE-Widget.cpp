@@ -1083,7 +1083,9 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 	float rowY = FUCK::GetCursorPos().y;
 
 	if (drawCheckbox) {
-		FUCK::SetCursorPos(ImVec2(a_rowStartX, rowY + FUCK::Scale(4.0f)));
+		// FUCK leaves a gap above the checkbox but not above the button beside it, so it starts higher by that much
+		FUCK::SetCursorPos(ImVec2(a_rowStartX, rowY - _tuckedRowGap));
+		const float callY = FUCK::GetCursorScreenPos().y;
 		if (presetsBox) {
 			if (FUCK::Checkbox("$RACE_ReplacePresets"_T, openMenu ? &Prefs().replaceOpenPresets : &Prefs().replacePresets, false))
 				SaveSettings();
@@ -1091,6 +1093,7 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 			SaveSettings();
 			ToggleRaceStats();
 		}
+		_tuckedRowGap = FUCK::GetItemRectMin().y - callY;
 	}
 
 	if (drawFov) {
