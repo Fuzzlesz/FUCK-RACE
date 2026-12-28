@@ -239,6 +239,7 @@ private:
 	int                    _filterSex   = -1;  // -1 either
 	std::set<RE::TESRace*> _filterRaces;       // none shows every race
 	std::string            _saveName;
+	std::string            _saveDefault;       // saved under while the field's empty, and shown in it. Made again once it's emptied
 	std::string            _saveNote;          // shown in the empty name field after a save, or a failed load, in place of a line beneath
 	bool                   _saveNoteBad = false;
 	double                 _saveNoteAt  = 0.0;

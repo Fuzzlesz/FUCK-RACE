@@ -335,6 +335,15 @@ namespace
 		return rel;
 	}
 
+	// Named as RaceMenu's own default is, e.g. Preset_12-28-2026_14-28-5
+	std::string DefaultPresetName()
+	{
+		const auto now = std::time(nullptr);
+		std::tm    local{};
+		localtime_s(&local, &now);
+		return std::format("Preset_{}-{}-{}_{}-{}-{}", local.tm_mon + 1, local.tm_mday, local.tm_year + 1900, local.tm_hour, local.tm_min, local.tm_sec);
+	}
+
 	// The preset's portrait, named and foldered as the preset is, e.g. portraits\Nord\Male\Alvor.png, so it's easy to find
 	std::string PortraitPath(const std::string& a_rel)
 	{
@@ -1265,6 +1274,7 @@ void RacePresets::MergeScan(std::vector<Entry> a_found)
 		}
 	}
 	_entries = std::move(a_found);
+	_saveDefault.clear();
 }
 
 // Refresh the browser while it slides in. Only the directory walk and file timestamps go to the worker.
@@ -2305,6 +2315,7 @@ bool RacePresets::SavePreset(RE::GFxMovieView* a_movie, const std::string& a_nam
 	if (ok) {
 		_selected = rel;
 		_saveName.clear();
+		_saveDefault.clear();
 	}
 	return ok;
 }
@@ -3746,6 +3757,8 @@ void RacePresets::DrawFooter()
 	// until the field's emptied
 	if (_renameFrom && (_saveName.empty() || !Find(*_renameFrom)))
 		_renameFrom.reset();
+	if (_saveDefault.empty())
+		_saveDefault = DefaultPresetName();
 	const char* saveLabel = _renameFrom ? "$RACE_PresetRenameButton"_T : "$RACE_PresetSave"_T;
 	const float saveW     = buttonW(saveLabel) + spacing;
 	const float saveTop   = std::floor(FUCK::GetCursorScreenPos().y);
@@ -3761,13 +3774,13 @@ void RacePresets::DrawFooter()
 		FUCK::SetTooltip(_renameFrom ? "$RACE_PresetRenameTip"_T : "$RACE_PresetSaveTip"_T);
 	if (typing || !_saveName.empty() || FUCK::GetTime() - _saveNoteAt > kNoteSeconds)
 		_saveNote.clear();
-	if (!_saveNote.empty()) {
+	if (_saveName.empty()) {
 		const ImVec2      min   = FUCK::GetItemRectMin();
 		const ImVec2      max   = FUCK::GetItemRectMax();
 		const float       room  = max.x - min.x - pad.x * 2.0f;
-		const std::string shown = Fit(_saveNote, room);
+		const std::string shown = Fit(_saveNote.empty() ? _saveDefault : _saveNote, room);
 		FUCK::SetCursorScreenPos(ImVec2(min.x + pad.x, std::round(min.y + (max.y - min.y - FUCK::GetTextLineHeight()) * 0.5f)));
-		if (_saveNoteBad)
+		if (_saveNoteBad && !_saveNote.empty())
 			FUCK::TextColored(kNoteBad, "%s", shown.c_str());
 		else
 			FUCK::TextDisabled("%s", shown.c_str());
@@ -3775,7 +3788,7 @@ void RacePresets::DrawFooter()
 	FUCK::EndGroup();
 	FUCK::SameLine();
 	FUCK::SetCursorScreenPos(ImVec2(FUCK::GetCursorScreenPos().x, saveTop));
-	const bool nameOk = ValidPresetName(_saveName);
+	const bool nameOk = _saveName.empty() ? !_renameFrom : ValidPresetName(_saveName);
 	FUCK::BeginDisabled(!nameOk);
 	if ((FUCK::Button(saveLabel) || entered) && nameOk) {
 		if (_renameFrom) {
@@ -3783,7 +3796,7 @@ void RacePresets::DrawFooter()
 			_renameFrom.reset();
 			_saveName.clear();
 		} else {
-			_saveAsk = _saveName;
+			_saveAsk = _saveName.empty() ? _saveDefault : _saveName;
 		}
 	}
 	FUCK::PopStyleVar();
