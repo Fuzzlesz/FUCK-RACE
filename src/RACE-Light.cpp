@@ -53,15 +53,18 @@ void RaceLightManager::OnRaceMenuOpen()
 	_isOpen     = false;
 	_lightFound = false;
 	_rmLightRef.reset();
-	_openTime     = FUCK::GetTime();
-	_lastScanTime = 0.0;
+	_nextLightRef.reset();
+	_waitFrom = FUCK::GetTime();
 
 	auto rmLightBase = GetRaceMenuLightBase();
 
 	if (rmLightBase) {
 		_radius = rmLightBase->data.radius;
-		_fade   = rmLightBase->fade;
+		_fade   = rmLightBase->fade > 0.0f ? rmLightBase->fade : _fade;
 		_color  = { rmLightBase->data.color.red, rmLightBase->data.color.green, rmLightBase->data.color.blue, 0 };
+
+		// So RaceMenu's loads dark, until HandOver() turns it on
+		rmLightBase->fade = 0.0f;
 	}
 }
 
@@ -69,27 +72,29 @@ void RaceLightManager::OnRaceMenuClose()
 {
 	// RaceMenu cleans up its own light. Only remove the fallback we placed.
 	RemoveOwnLight();
+	if (auto base = GetRaceMenuLightBase())
+		base->fade = _fade;
+	_nextLightRef.reset();
 	_lightFound = false;
+	_menuReady  = false;
 	_rmLightRef.reset();
 }
 
 // RaceMenu's script places its light as the menu opens, so a game busy with scripts can open the menu without one, or get it very late.
-// After a moment without it one is placed here, in the same spot, and handed back to RaceMenu's own if that turns up
+// After a moment without it one is placed here, in the same spot, and handed back to RaceMenu's own if that turns up.
+// The script starts once the menu says it's ready, which OpenRaceMenu does later than RaceMenu, so the moment is counted from then
 void RaceLightManager::OnAdvanceMovie()
 {
 	constexpr double WAIT_FOR_RACEMENU = 0.5;  // seconds, used for light
-	constexpr double SCAN_INTERVAL     = 0.25;
+	constexpr double WAIT_AT_MOST      = 3.0;  // if the menu never says it's ready, or RaceMenu's light never settles
 
 	const double now = FUCK::GetTime();
 
-	// RaceMenu's light is looked for until it's found, even with ours up, so the two are never both lit
-	const bool ownLight = static_cast<bool>(_ownLightRef.get());
-	if ((!_lightFound || ownLight) && now - _lastScanTime >= SCAN_INTERVAL) {
-		_lastScanTime = now;
-		ScanForRaceMenuLight();
+	if (!_lightFound || _ownLightRef.get()) {
+		HandOver(now);
 	}
 
-	if (!_lightFound && !ownLight && now - _openTime >= WAIT_FOR_RACEMENU) {
+	if (!_lightFound && now - _waitFrom >= (_menuReady && !_nextLightRef.get() ? WAIT_FOR_RACEMENU : WAIT_AT_MOST)) {
 		PlaceOwnLight();
 	}
 }
@@ -98,6 +103,10 @@ void RaceLightManager::OnAdvanceMovie()
 // It's answered here as it's sent, so the light switches at once and the script's toggle lands on a light already switched
 RE::BSEventNotifyControl RaceLightManager::ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*)
 {
+	if (a_event && a_event->eventName == "RSM_Initialized" && !_menuReady) {
+		_menuReady = true;
+		_waitFrom  = FUCK::GetTime();
+	}
 	if (a_event && a_event->eventName == "RSM_ToggleLight") {
 		if (auto ref = _rmLightRef.get()) {
 			if (a_event->numArg != 0.0f) {
@@ -119,7 +128,8 @@ void RaceLightManager::PlaceOwnLight()
 		return;
 	}
 
-	auto ref = player->PlaceObjectAtMe(base, false);
+	base->fade = _fade;
+	auto ref   = player->PlaceObjectAtMe(base, false);
 	if (!ref) {
 		return;
 	}
@@ -134,7 +144,7 @@ void RaceLightManager::PlaceOwnLight()
 	_ownLightRef = ref->GetHandle();
 	_rmLightRef  = _ownLightRef;
 	_lightFound  = true;
-	_needsUpdate = true;  // so any light settings changed this session carry over
+	ApplyToLight();
 
 	logger::info("RaceMenu's light hadn't been placed by its script, so RaceMenu Enhancer placed one");
 }
@@ -148,35 +158,58 @@ void RaceLightManager::RemoveOwnLight()
 	_ownLightRef.reset();
 }
 
-void RaceLightManager::ScanForRaceMenuLight()
+RE::NiPointer<RE::TESObjectREFR> RaceLightManager::FindRaceMenuLight()
 {
-	auto player = RE::PlayerCharacter::GetSingleton();
-	if (!player || !player->GetParentCell()) {
-		return;
-	}
-
+	auto player      = RE::PlayerCharacter::GetSingleton();
 	auto rmLightBase = GetRaceMenuLightBase();
-
-	if (!rmLightBase) {
-		return;
+	if (!player || !player->GetParentCell() || !rmLightBase) {
+		return nullptr;
 	}
 
 	const auto ownLight = _ownLightRef.get();
 	for (auto& item : player->GetParentCell()->GetRuntimeData().references) {
 		if (auto ref = item.get()) {
 			if (ref->GetBaseObject() == rmLightBase && !ref->IsDeleted() && !ref->IsDisabled() && ref != ownLight.get()) {
-				// RaceMenu's own arrived, so it takes over from ours. It's moved to ours first, as the script places it at the player's feet and only then in front
-				if (ownLight) {
-					ref->SetPosition(ownLight->GetPosition());
-				}
-				RemoveOwnLight();
-				_rmLightRef  = ref->GetHandle();
-				_lightFound  = true;
-				_needsUpdate = true;
-				break;
+				return RE::NiPointer(ref);
 			}
 		}
 	}
+	return nullptr;
+}
+
+// RaceMenu's script places its light at the player's feet and then moves it in front, which loads it again, so it's kept dark until
+// it has stayed put a moment. If ours is up, the two swap in one frame
+void RaceLightManager::HandOver(double a_now)
+{
+	constexpr double SETTLE = 0.3;
+
+	auto ref = _nextLightRef.get();
+	if (!ref || ref->IsDeleted()) {
+		ref        = FindRaceMenuLight();
+		_nextSince = a_now;
+		if (!ref) {
+			return;
+		}
+		_nextLightRef = ref->GetHandle();
+	}
+
+	const auto player = RE::PlayerCharacter::GetSingleton();
+	const auto light  = ref->Is3DLoaded() ? FindPointLight(ref->Get3D()) : nullptr;
+	if (!light || !player || ref->GetPosition().GetDistance(player->GetPosition()) < 1.0f) {
+		_nextSince = a_now;
+	}
+	if (a_now - _nextSince < SETTLE) {
+		if (light) {
+			light->GetLightRuntimeData().fade = 0.0f;
+		}
+		return;
+	}
+
+	_rmLightRef = ref->GetHandle();
+	_nextLightRef.reset();
+	_lightFound = true;
+	ApplyToLight();
+	RemoveOwnLight();
 }
 
 void RaceLightManager::ApplyToLight()
@@ -218,10 +251,6 @@ void RaceLightManager::Update()
 {
 	if (!RaceWidget::GetSingleton()->IsActive()) {
 		return;
-	}
-
-	if (_needsUpdate && !_lightFound) {
-		ScanForRaceMenuLight();
 	}
 
 	if (_needsUpdate && _lightFound) {

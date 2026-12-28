@@ -32,7 +32,8 @@ private:
 	RE::TESObjectLIGH*       GetRaceMenuLightBase();
 	static RE::NiPointLight* FindPointLight(RE::NiAVObject* a_node);
 
-	void ScanForRaceMenuLight();
+	RE::NiPointer<RE::TESObjectREFR> FindRaceMenuLight();
+	void HandOver(double a_now);
 	void ApplyToLight();
 	void PlaceOwnLight();
 	void RemoveOwnLight();
@@ -50,8 +51,10 @@ private:
 
 	// Placed here when RaceMenu's script is too slow to place its own (see OnAdvanceMovie)
 	RE::ObjectRefHandle _ownLightRef;
-	double              _openTime     = 0.0;
-	double              _lastScanTime = 0.0;
+	RE::ObjectRefHandle _nextLightRef;  // RaceMenu's, kept dark until it has settled
+	double              _nextSince    = 0.0;
+	double              _waitFrom     = 0.0;
+	bool                _menuReady    = false;
 
 	float         _fade        = 1.0f;
 	std::uint32_t _radius      = 500;
