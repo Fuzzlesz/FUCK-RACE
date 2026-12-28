@@ -3579,19 +3579,24 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 					if (entry.sex >= 0)
 						tip += entry.sex == 1 ? "$RACE_PresetFemale"_T : "$RACE_PresetMale"_T;
 				}
-				if (entry.read) {
-					tip += std::format("\n{} {}, {} {}, {} {}", entry.mods.size(), "$RACE_PresetPlugins"_T, entry.headParts, "$RACE_PresetParts"_T, entry.sliders, "$RACE_PresetSliders"_T);
-				}
-				if (entry.pairedHead.empty() && entry.parts.empty()) {
-					FUCK::SetTooltip(tip.c_str());
-				} else if (FUCK::BeginTooltip()) {
+				if (FUCK::BeginTooltip()) {
 					FUCK::TextUnformatted(tip.c_str());
+
+					const float  height = FUCK::GetTextLineHeight();
+					const ImVec2 gap    = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing);
+					FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap.x, gap.y * 0.5f));
+					FUCK::PushFont(nullptr, height * 0.8f);
+					if (entry.read)
+						FUCK::Text("%zu %s, %d %s, %d %s", entry.mods.size(), "$RACE_PresetPlugins"_T, entry.headParts, "$RACE_PresetParts"_T, entry.sliders, "$RACE_PresetSliders"_T);
 					if (!entry.pairedHead.empty())
 						FUCK::TextColored(kNoteGood, "%s %s", "$RACE_PresetPairedHead"_T, fs::path(entry.pairedHead).filename().string().c_str());
-					FUCK::PushFont(nullptr, FUCK::GetTextLineHeight() * 0.8f);
+					FUCK::PopFont();
+
+					FUCK::PushFont(nullptr, height * 0.7f);
 					for (const auto& [name, loaded] : entry.parts)
 						FUCK::TextColored(loaded ? kNoteGood : kNoteBad, "%s", name.c_str());
 					FUCK::PopFont();
+					FUCK::PopStyleVar();
 					FUCK::EndTooltip();
 				}
 			}
