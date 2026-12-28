@@ -58,6 +58,7 @@ private:
 		bool                     read      = false;
 		std::vector<std::string> mods;
 		std::vector<std::string> missingMods;
+		std::vector<std::pair<std::string, bool>> parts;  // its head parts, or the plugin for one that's missing, and whether each is loaded
 		int                      headParts = 0;
 		int                      colours   = 0;
 		int                      sliders   = 0;

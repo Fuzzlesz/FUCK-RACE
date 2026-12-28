@@ -71,7 +71,7 @@ namespace
 
 	constexpr const char* kCharGenDir = "Data\\SKSE\\Plugins\\CharGen";
 	constexpr int         kSculptMode = 3;
-	constexpr ImVec4      kPairedHeadColour{ 0.45f, 0.90f, 0.55f, 1.0f };
+	constexpr ImVec4      kNoteGood{ 0.45f, 0.90f, 0.55f, 1.0f };
 
 	std::string PairedHeadPath(const std::string& a_rel)
 	{
@@ -684,7 +684,8 @@ namespace
 	// Read the .jslot for race and sex clues, since RaceMenu's preset reader only gives us the names of the parts.
 	// Eyes or brows can narrow down the races when several share a face. Return false if the .jslot can't be read
 	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex,
-		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr, std::string* a_brokenMorph = nullptr)
+		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr, std::string* a_brokenMorph = nullptr,
+		std::vector<std::pair<std::string, bool>>* a_parts = nullptr)
 	{
 		const auto preset = ReadJslot(a_file);
 		if (!preset)
@@ -731,6 +732,25 @@ namespace
 				others.push_back(head);
 			if (a_brokenMorph && a_brokenMorph->empty())
 				*a_brokenMorph = BrokenMorphOf(head);
+
+			if (a_parts && head) {
+				const char* name = head->GetFullName();
+				if (!name || !*name)
+					name = head->GetFormEditorID();
+				if (name && *name)
+					a_parts->emplace_back(name, true);
+			} else if (a_parts) {
+				// A missing part has no name to show, so the plugin it needs is shown, once for all its parts
+				const auto plugin = part.formIdentifier.substr(0, part.formIdentifier.rfind('|'));
+				if (!plugin.empty() && std::ranges::none_of(*a_parts, [&](const auto& a_part) { return !a_part.second && _stricmp(a_part.first.c_str(), plugin.c_str()) == 0; }))
+					a_parts->emplace_back(plugin, false);
+			}
+		}
+		if (a_parts && a_missing) {
+			for (const auto& mod : *a_missing) {
+				if (std::ranges::none_of(*a_parts, [&](const auto& a_part) { return !a_part.second && _stricmp(a_part.first.c_str(), mod.c_str()) == 0; }))
+					a_parts->emplace_back(mod, false);
+			}
 		}
 
 		// The sex by the face, else by the most of the other parts made for one, as a head mod's face can be marked for neither or
@@ -1234,6 +1254,7 @@ void RacePresets::MergeScan(std::vector<Entry> a_found)
 			entry.bodyRead       = old->bodyRead;
 			entry.mods           = std::move(old->mods);
 			entry.missingMods    = std::move(old->missingMods);
+			entry.parts          = std::move(old->parts);
 			entry.headParts      = old->headParts;
 			entry.colours        = old->colours;
 			entry.sliders        = old->sliders;
@@ -2086,7 +2107,8 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 		int                       sex     = -1;
 		std::vector<std::string> mods, missing;
 		std::string              broken;
-		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing, &broken);
+		std::vector<std::pair<std::string, bool>> parts;
+		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing, &broken, &parts);
 
 		std::scoped_lock lock(_lock);
 		if (auto* entry = Find(rel)) {
@@ -2094,6 +2116,7 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
 			entry->bodyRead    = true;
 			entry->mods        = std::move(mods);
 			entry->missingMods = std::move(missing);
+			entry->parts       = std::move(parts);
 			entry->headParts   = ok ? ArraySize(out, "headParts") : 0;
 			entry->colours     = ok ? ArraySize(out, "tints") : 0;
 			entry->sliders     = ok ? ArraySize(out, "morphs") : 0;
@@ -3196,7 +3219,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 				break;
 			if (entry.bodyRead || entry.read)
 				continue;
-			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.brokenMorph) ||
+			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.brokenMorph, &entry.parts) ||
 			                 !entry.brokenMorph.empty();
 			entry.bodyRead = true;
 		}
@@ -3548,17 +3571,16 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 				if (entry.read) {
 					tip += std::format("\n{} {}, {} {}, {} {}", entry.mods.size(), "$RACE_PresetPlugins"_T, entry.headParts, "$RACE_PresetParts"_T, entry.sliders, "$RACE_PresetSliders"_T);
 				}
-				if (entry.pairedHead.empty() && entry.missingMods.empty()) {
+				if (entry.pairedHead.empty() && entry.parts.empty()) {
 					FUCK::SetTooltip(tip.c_str());
 				} else if (FUCK::BeginTooltip()) {
 					FUCK::TextUnformatted(tip.c_str());
 					if (!entry.pairedHead.empty())
-						FUCK::TextColored(kPairedHeadColour, "%s %s", "$RACE_PresetPairedHead"_T, fs::path(entry.pairedHead).filename().string().c_str());
-					if (!entry.missingMods.empty()) {
-						FUCK::TextColored(kNoteBad, "%s", "$RACE_PresetMissingPlugins"_T);
-						for (const auto& mod : entry.missingMods)
-							FUCK::TextColored(kNoteBad, "%s", mod.c_str());
-					}
+						FUCK::TextColored(kNoteGood, "%s %s", "$RACE_PresetPairedHead"_T, fs::path(entry.pairedHead).filename().string().c_str());
+					FUCK::PushFont(nullptr, FUCK::GetTextLineHeight() * 0.8f);
+					for (const auto& [name, loaded] : entry.parts)
+						FUCK::TextColored(loaded ? kNoteGood : kNoteBad, "%s", name.c_str());
+					FUCK::PopFont();
 					FUCK::EndTooltip();
 				}
 			}
