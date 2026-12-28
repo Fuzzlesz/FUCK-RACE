@@ -40,11 +40,18 @@ private:
 	void UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
 	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha);
 
+	struct HueSat
+	{
+		float hue;
+		float sat;
+	};
+
 	float                        _rgba[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 	std::optional<std::uint32_t> _lastArgb;
 
 	std::mutex                   _pendingLock;
 	std::optional<std::uint32_t> _pendingArgb;
+	std::optional<HueSat>        _pendingHueSat;  // sent with it, as black, white and greys don't hold theirs
 	std::optional<std::uint32_t> _acceptedArgb;
 
 	bool   _awaitingApply = false;
@@ -68,6 +75,10 @@ private:
 	std::atomic<bool>            _openNoAlpha{ false };
 	std::atomic<OpenAsk>         _openAsk{ OpenAsk::kNone };
 	std::optional<std::uint32_t> _openQueued;
+	std::optional<HueSat>        _openQueuedHueSat;
+	std::atomic<HueSat>          _openHueSat{};          // the menu's own, for drawing
+	std::atomic<bool>            _openFresh{ false };    // just opened, so ours starts from its hue
+	float                        _hsva[4]{ 0.0f, 0.0f, 1.0f, 1.0f };
 	double                       _openLastSend  = 0.0;
 	float                        _openHintScale = 1.0f;
 

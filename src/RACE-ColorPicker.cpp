@@ -184,6 +184,34 @@ namespace
 		a_rgba[2] = (a_argb & 0xFF) / 255.0f;
 		a_rgba[3] = (a_argb >> 24) / 255.0f;
 	}
+
+	// Keeps the hue a grey has none of, and the saturation black has none of
+	void ToHsva(const float a_rgba[4], float a_hsva[4])
+	{
+		const float r = a_rgba[0], g = a_rgba[1], b = a_rgba[2];
+		const float high  = std::max({ r, g, b });
+		const float range = high - std::min({ r, g, b });
+		if (range > 0.0f) {
+			const float hue = high == r ? (g - b) / range : high == g ? (b - r) / range + 2.0f : (r - g) / range + 4.0f;
+			a_hsva[0]       = (hue < 0.0f ? hue + 6.0f : hue) / 6.0f;
+		}
+		if (high > 0.0f)
+			a_hsva[1] = range / high;
+		a_hsva[2] = high;
+		a_hsva[3] = a_rgba[3];
+	}
+
+	void ToRgba(const float a_hsva[4], float a_rgba[4])
+	{
+		const auto channel = [&](float a_offset) {
+			const float k = std::fmod(a_offset + a_hsva[0] * 6.0f, 6.0f);
+			return a_hsva[2] * (1.0f - a_hsva[1] * std::clamp(std::min(k, 4.0f - k), 0.0f, 1.0f));
+		};
+		a_rgba[0] = channel(5.0f);
+		a_rgba[1] = channel(3.0f);
+		a_rgba[2] = channel(1.0f);
+		a_rgba[3] = a_hsva[3];
+	}
 }
 
 void RaceColorPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
@@ -468,9 +496,11 @@ void RaceColorPicker::InstallOpenHooks(RE::GFxMovieView* a_movie, RE::GFxValue& 
 void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 {
 	std::optional<std::uint32_t> argb;
+	std::optional<HueSat>        hueSat;
 	{
 		std::scoped_lock lock(_pendingLock);
-		argb = std::exchange(_pendingArgb, std::nullopt);
+		argb   = std::exchange(_pendingArgb, std::nullopt);
+		hueSat = std::exchange(_pendingHueSat, std::nullopt);
 	}
 	const auto ask = _openAsk.exchange(OpenAsk::kNone);
 
@@ -485,6 +515,7 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 
 	// Its picker is a movie of its own, loaded each time
 	RE::GFxValue colors, view, ready;
+	const bool   wasStandingIn = _standingIn;
 	_standingIn = stand && a_menu.GetMember("colors", &colors) && colors.IsObject() &&
 	              colors.Invoke("pickerView", &view, nullptr, 0) && view.IsObject() &&
 	              view.GetMember("ready", &ready) && ready.IsBool() && ready.GetBool();
@@ -498,12 +529,19 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 	               type.GetNumber() == TINT_TYPE_HAIR;
 
 	// Paced, as its own timer for a preview that comes too soon stalls while our picker's in use
-	if (argb)
-		_openQueued = argb;
+	if (argb) {
+		_openQueued       = argb;
+		_openQueuedHueSat = hueSat;
+	}
 	const double now = FUCK::GetTime();
 	if (_openQueued && (ask == OpenAsk::kAccept || now - _openLastSend >= APPLY_INTERVAL)) {
 		RE::GFxValue args[2] = { ToNumber(*_openQueued), RE::GFxValue(false) };
 		view.Invoke("setColor", nullptr, args, 2);
+		// It works these out from the colour, so ours go in after, for its changed() to draw
+		if (_openQueuedHueSat) {
+			view.SetMember("hue", RE::GFxValue(_openQueuedHueSat->hue * 360.0));
+			view.SetMember("sat", RE::GFxValue(static_cast<double>(_openQueuedHueSat->sat)));
+		}
 		view.Invoke("changed", nullptr, nullptr, 0);
 		_openLastSend = now;
 		_openQueued.reset();
@@ -514,6 +552,13 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 		_openArgb = *_openQueued;
 	else if (view.GetMember("color", &color) && color.IsNumber())
 		_openArgb = ToArgb(color.GetNumber());
+
+	if (!wasStandingIn) {
+		RE::GFxValue hue, sat;
+		if (view.GetMember("hue", &hue) && hue.IsNumber() && view.GetMember("sat", &sat) && sat.IsNumber())
+			_openHueSat = HueSat{ static_cast<float>(hue.GetNumber() / 360.0), static_cast<float>(sat.GetNumber()) };
+		_openFresh = true;
+	}
 
 	if (ask != OpenAsk::kNone) {
 		view.Invoke(ask == OpenAsk::kAccept ? "apply" : "cancel", nullptr, nullptr, 0);
@@ -533,8 +578,15 @@ void RaceColorPicker::DrawOpenColor(float a_width)
 
 	const bool          noAlpha = _openNoAlpha;
 	const std::uint32_t argb    = _openArgb.load() | (noAlpha ? 0xFF000000 : 0);
-	if (!hasPending && _lastArgb != argb) {
+	const bool          fresh   = _openFresh.exchange(false);
+	if (fresh) {
+		const HueSat own = _openHueSat;
+		_hsva[0]         = own.hue;
+		_hsva[1]         = own.sat;
+	}
+	if (fresh || (!hasPending && _lastArgb != argb)) {
 		UnpackArgb(argb, _rgba);
+		ToHsva(_rgba, _hsva);
 		_lastArgb = argb;
 	}
 
@@ -548,20 +600,32 @@ void RaceColorPicker::DrawOpenColor(float a_width)
 
 		FUCK::SeparatorText("$RACE_Color"_T);
 
-		int flags = ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf;
+		// Edited as HSV, so its hue can be moved on a grey too
+		int flags = ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf | ImGuiColorEditFlags_InputHSV;
 		if (noAlpha)
 			flags |= ImGuiColorEditFlags_NoAlpha;
+		const HueSat before{ _hsva[0], _hsva[1] };
 		FUCK::SetNextItemWidth(-1.0f);
-		if (FUCK::ColorEdit4("##RaceOpenColor", _rgba, flags)) {
+		if (FUCK::ColorEdit4("##RaceOpenColor", _hsva, flags)) {
 			if (noAlpha)
-				_rgba[3] = 1.0f;
-			QueueColor(PackArgb(_rgba));
+				_hsva[3] = 1.0f;
+			ToRgba(_hsva, _rgba);
+			const std::uint32_t edited = PackArgb(_rgba);
+			if (_lastArgb != edited || before.hue != _hsva[0] || before.sat != _hsva[1]) {
+				_lastArgb = edited;
+				std::scoped_lock lock(_pendingLock);
+				_pendingArgb   = edited;
+				_pendingHueSat = HueSat{ _hsva[0], _hsva[1] };
+			}
 		}
+		const auto drawn = _lastArgb;
 
 		auto& colors = RaceSettings::GetSingleton()->color;
 		DrawPalette(colors.swatches, "##OpenSwatches", "$RACE_ColorSwatches"_T, noAlpha);
 		if (!colors.recent.Empty())
 			DrawPalette(colors.recent, "##OpenRecent", "$RACE_ColorRecent"_T, noAlpha);
+		if (_lastArgb != drawn)
+			ToHsva(_rgba, _hsva);
 
 		FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(4.0f)));
 		const PanelKeys::Hint hints[] = {
@@ -900,6 +964,7 @@ void RaceColorPicker::QueueColor(std::uint32_t a_argb)
 
 	std::scoped_lock lock(_pendingLock);
 	_pendingArgb = a_argb;
+	_pendingHueSat.reset();
 }
 
 void RaceColorPicker::DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha)
