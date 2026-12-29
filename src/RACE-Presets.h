@@ -162,7 +162,8 @@ private:
 	void SaveFavourites() const;
 	void ToggleFavourite(const std::string& a_rel);
 
-	void ReadSome(RE::GFxMovieView* a_movie, int a_count);
+	void ReadSome(RE::GFxMovieView* a_movie);
+	bool ReadBodyOf(const std::string& a_rel);  // its plugins, parts, race and sex. False when it can't be loaded
 	SwitchResult StepSwitch(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const Body& a_body, Switch& a_switch);
 	Body BodyOf(const std::string& a_rel);
 	SwitchResult StepLoad(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PendingLoad& a_load);
@@ -257,6 +258,7 @@ private:
 	bool                                               _scanAsk        = true;
 	std::optional<std::string>                         _duplicateAsk;
 	std::optional<std::string>                         _deleteAsk;
+	std::optional<std::string>                         _countsAsk;              // the card hovered, for its tooltip
 	std::optional<std::string>                         _retryAsk;               // a portrait skipped after a crash, to try again
 	std::optional<std::pair<std::string, std::string>> _renameAsk;              // from, to
 	std::optional<std::string>                         _renameFrom;             // the preset being renamed, its name in the save field

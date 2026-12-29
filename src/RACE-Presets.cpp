@@ -177,8 +177,9 @@ namespace
 	constexpr int kPortraitSize  = 320;
 	constexpr int kPortraitShown = 256;  // its tooltip's width before the resolution scale, drawn finer than it's shown
 
-	// RaceMenu's reader, a few presets each movie update, and a host's own, as many as fit in a few milliseconds a frame
-	constexpr int  kReadsAFrame = 4;
+	// The presets are read a little a frame, once the tab's been open a moment, and a host's as soon as it's shown
+	constexpr double kReadsAfter = 1.0;  // seconds on the tab
+	constexpr auto kReadFor = std::chrono::milliseconds(2);
 	constexpr auto kHostReadFor = std::chrono::milliseconds(4);
 
 	// How long a preset message stays up, and how a failure is coloured
@@ -1383,7 +1384,7 @@ RacePresets::Kind RacePresets::KindOf(RE::TESRace* a_race)
 bool RacePresets::SuitsHost(const Entry& a_entry) const
 {
 	// The player's sex, and Khajiit, Argonian or the rest as they are. One not read yet waits, and one that can't be told shows
-	if (!a_entry.bodyRead && !a_entry.read)
+	if (!a_entry.bodyRead)
 		return false;
 	if (a_entry.sex >= 0 && _hostSex >= 0 && a_entry.sex != _hostSex)
 		return false;
@@ -1981,6 +1982,15 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_autoHeld = false;
 	}
 
+	// One picked before the list got to it is read now, for its race and sex, and as a broken one can crash the game
+	const auto unread = [&] {
+		std::scoped_lock lock(_lock);
+		const auto*      entry = Find(*load);
+		return entry && !entry->bodyRead;
+	};
+	if (load && unread() && !ReadBodyOf(*load))
+		load.reset();
+
 	// The framing held from the ask until the new head's built, so the switch and the load show as one move of the camera
 	if (load) {
 		_loadGuard.reset();
@@ -2049,7 +2059,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		_autoHeld = false;
 	}
 
-	ReadSome(a_movie, kReadsAFrame);
+	ReadSome(a_movie);
 
 	// Missing portraits made as they're found, on opening and as presets are added. One that couldn't be made isn't missing, so a
 	// failure can't start it over and over; Remake tries those again
@@ -2094,48 +2104,66 @@ void RacePresets::OnRaceMenuClose()
 	_openLoading     = false;
 }
 
-void RacePresets::ReadSome(RE::GFxMovieView* a_movie, int a_count)
+bool RacePresets::ReadBodyOf(const std::string& a_rel)
 {
-	std::vector<std::string> todo;
+	std::vector<RE::TESRace*> races;
+	int                       sex = -1;
+	std::vector<std::string>  mods, missing;
+	std::string               broken;
+	std::vector<std::pair<std::string, bool>> parts;
+	const bool good = ReadBody(fs::path(kPresetsDir) / a_rel, races, sex, &mods, &missing, &broken, &parts) && broken.empty();
+
+	std::scoped_lock lock(_lock);
+	if (auto* entry = Find(a_rel)) {
+		entry->bodyRead    = true;
+		entry->mods        = std::move(mods);
+		entry->missingMods = std::move(missing);
+		entry->parts       = std::move(parts);
+		entry->races       = std::move(races);
+		entry->sex         = sex;
+		entry->damaged     = !good;
+		entry->brokenMorph = std::move(broken);
+	}
+	return good;
+}
+
+void RacePresets::ReadSome(RE::GFxMovieView* a_movie)
+{
+	// The counts in a card's tooltip are only read once it's hovered, as they take RaceMenu a whole read of the preset
+	std::optional<std::string> counts;
 	{
 		std::scoped_lock lock(_lock);
-		for (const auto& entry : _entries) {
-			if (!entry.read) {
-				todo.push_back(entry.rel);
-				if (static_cast<int>(todo.size()) >= a_count)
-					break;
-			}
-		}
+		counts = std::exchange(_countsAsk, std::nullopt);
 	}
-
-	for (const auto& rel : todo) {
+	if (counts) {
 		RE::GFxValue out;
 		a_movie->CreateObject(&out);
-		const bool ok = CallCharGen(a_movie, "ReadPreset", std::format("{}\\{}", kPresetsDir, rel), &out);
-
-		std::vector<RE::TESRace*> races;
-		int                       sex     = -1;
-		std::vector<std::string> mods, missing;
-		std::string              broken;
-		std::vector<std::pair<std::string, bool>> parts;
-		const bool damaged = !ReadBody(fs::path(kPresetsDir) / rel, races, sex, &mods, &missing, &broken, &parts);
+		const bool ok = CallCharGen(a_movie, "ReadPreset", std::format("{}\\{}", kPresetsDir, *counts), &out);
 
 		std::scoped_lock lock(_lock);
-		if (auto* entry = Find(rel)) {
-			entry->read        = true;
-			entry->bodyRead    = true;
-			entry->mods        = std::move(mods);
-			entry->missingMods = std::move(missing);
-			entry->parts       = std::move(parts);
-			entry->headParts   = ok ? ArraySize(out, "headParts") : 0;
-			entry->colours     = ok ? ArraySize(out, "tints") : 0;
-			entry->sliders     = ok ? ArraySize(out, "morphs") : 0;
-			entry->races       = std::move(races);
-			entry->sex         = sex;
-			entry->damaged     = damaged || !broken.empty();
-			entry->brokenMorph = std::move(broken);
+		if (auto* entry = Find(*counts)) {
+			entry->read      = true;
+			entry->headParts = ok ? ArraySize(out, "headParts") : 0;
+			entry->colours   = ok ? ArraySize(out, "tints") : 0;
+			entry->sliders   = ok ? ArraySize(out, "morphs") : 0;
 		}
 	}
+
+	// The rest once the camera and the panel have settled, a little a frame, as a sculpted preset can be megabytes
+	if (SteadySeconds() - _onTabAt.load() < kReadsAfter)
+		return;
+	const auto until = std::chrono::steady_clock::now() + kReadFor;
+	do {
+		std::string rel;
+		{
+			std::scoped_lock lock(_lock);
+			const auto       next = std::ranges::find_if(_entries, [](const Entry& a_entry) { return !a_entry.bodyRead; });
+			if (next == _entries.end())
+				return;
+			rel = next->rel;
+		}
+		ReadBodyOf(rel);
+	} while (std::chrono::steady_clock::now() < until);
 }
 
 namespace
@@ -2860,7 +2888,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 
 			// Its race and sex, should the list not have read it yet
 			auto* entry = Find(a_copy.rel);
-			if (entry && !entry->read && entry->races.empty() && entry->sex < 0)
+			if (entry && !entry->bodyRead && entry->races.empty() && entry->sex < 0)
 				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex, nullptr, nullptr, &entry->brokenMorph);
 			if (entry && !entry->brokenMorph.empty()) {
 				entry->damaged = true;
@@ -3228,7 +3256,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 		for (auto& entry : _entries) {
 			if (std::chrono::steady_clock::now() >= until)
 				break;
-			if (entry.bodyRead || entry.read)
+			if (entry.bodyRead)
 				continue;
 			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.brokenMorph, &entry.parts) ||
 			                 !entry.brokenMorph.empty();
@@ -3579,6 +3607,8 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 					if (entry.sex >= 0)
 						tip += entry.sex == 1 ? "$RACE_PresetFemale"_T : "$RACE_PresetMale"_T;
 				}
+				if (!entry.read && !_hosted)
+					_countsAsk = entry.rel;
 				if (FUCK::BeginTooltip()) {
 					FUCK::TextUnformatted(tip.c_str());
 
@@ -3586,7 +3616,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 					const ImVec2 gap    = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing);
 					FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap.x, gap.y * 0.5f));
 					FUCK::PushFont(nullptr, height * 0.8f);
-					if (entry.read)
+					if (entry.read && entry.bodyRead)
 						FUCK::Text("%zu %s, %d %s, %d %s", entry.mods.size(), "$RACE_PresetPlugins"_T, entry.headParts, "$RACE_PresetParts"_T, entry.sliders, "$RACE_PresetSliders"_T);
 					if (!entry.pairedHead.empty())
 						FUCK::TextColored(kNoteGood, "%s %s", "$RACE_PresetPairedHead"_T, fs::path(entry.pairedHead).filename().string().c_str());
