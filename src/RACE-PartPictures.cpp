@@ -264,16 +264,18 @@ void RacePartPictures::Pause()
 	}
 }
 
-void RacePartPictures::Clear()
+bool RacePartPictures::Clear()
 {
 	std::scoped_lock lock(_lock);
 	_queue.clear();
 	_loaded.clear();
 	_states.clear();
 	std::error_code ec;
+	const bool any = fs::exists(PicturesDir(), ec);
 	fs::remove_all(PicturesDir(), ec);
 	if (ec)
 		logger::warn("Part pictures: couldn't clear {}: {}", PicturesDir(), ec.message());
+	return any;
 }
 
 // A part's picture made or not, unless it's been dropped since

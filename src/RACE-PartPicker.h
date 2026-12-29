@@ -89,9 +89,9 @@ private:
 
 	bool Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID);
 	bool OpenPaint(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PaintSlot a_slot);
-	bool OpenTint(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID);  // a slider's face tints, as War Paint has
+	bool OpenTint(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID);         // a slider's face tints, as War Paint has
 	bool CanChoose(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID) const;  // by a press on it, where RaceMenu has nothing for one
-	bool HasOther() const { return !_tint && (_hasOwn || _paint); }                      // RaceMenu has a panel of its own for what's open
+	bool HasOther() const { return !_tint && (_hasOwn || _paint); }                             // RaceMenu has a panel of its own for what's open
 	void Send(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index);  // tells the game
 	void Close();  // RaceMenu's panels come back in the movie update, once the picker's faded out
 	void Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index);

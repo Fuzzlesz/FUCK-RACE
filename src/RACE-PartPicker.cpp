@@ -612,6 +612,9 @@ namespace
 
 	// FUCK keeps the favourites, in this plugin's favourites.json, as each part's lowercased plugin|editor ID
 	constexpr const char* kFavouritesList = "Parts";
+
+	// Raised whenever a change here or in FUCK's renderer changes how a part's picture comes out, so they're made again
+	constexpr int kPictureVersion = 1;
 }
 
 void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
@@ -2129,11 +2132,15 @@ void RacePartPicker::LoadFavourites()
 
 	CSimpleIniA ini;
 	ini.SetUnicode();
-	if (ini.LoadFile(PartsIniPath().c_str()) < 0)
-		return;
-	_pluginHeaders = ini.GetBoolValue("View", "PluginHeaders", false);
-	_cards         = ini.GetBoolValue("View", "Cards", false);
-	_cardColumns   = std::clamp(static_cast<int>(ini.GetLongValue("View", "Columns", 3)), 2, 6);
+	if (ini.LoadFile(PartsIniPath().c_str()) >= 0) {
+		_pluginHeaders = ini.GetBoolValue("View", "PluginHeaders", false);
+		_cards         = ini.GetBoolValue("View", "Cards", false);
+		_cardColumns   = std::clamp(static_cast<int>(ini.GetLongValue("View", "Columns", 3)), 2, 6);
+	}
+
+	// Pictures from an older version are made again
+	if (ini.GetLongValue("Pictures", "Version", 0) < kPictureVersion && RacePartPictures::GetSingleton()->Clear())
+		SaveFavourites();
 }
 
 // The view, as FUCK saves the favourites itself
@@ -2147,6 +2154,7 @@ void RacePartPicker::SaveFavourites() const
 		ini.SetBoolValue("View", "Cards", true);
 	if (_cardColumns != 3)
 		ini.SetLongValue("View", "Columns", _cardColumns);
+	ini.SetLongValue("Pictures", "Version", kPictureVersion);
 	std::error_code ec;
 	fs::create_directories(FUCK::PluginSettings().GetConfigDirectory(), ec);
 	ini.SaveFile(PartsIniPath().c_str());

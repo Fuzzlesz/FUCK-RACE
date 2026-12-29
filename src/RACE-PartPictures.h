@@ -39,7 +39,7 @@ public:
 	void Step();   // once a movie update, as it loads models
 	void Stop();   // drops what hasn't been drawn yet
 	void Pause();  // the same, but those in view don't ask again
-	void Clear();  // deletes them all, to be made again
+	bool Clear();  // deletes them all, to be made again. Whether there were any
 
 private:
 	struct Loaded

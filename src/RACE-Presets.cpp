@@ -354,7 +354,7 @@ namespace
 	// portrait older than the version's first start counts as missing. That time is kept in presets.ini once portraits are first
 	// made on the new version, not before, so nothing's written for someone who never makes any, and a run cut short carries on
 	// where it stopped rather than starting over
-	constexpr int kPortraitVersion = 2;
+	constexpr int kPortraitVersion = 3;
 
 	// Portraits written before this, in file time, are made again. Read by the scan on its own thread
 	std::atomic<std::int64_t> g_portraitsStaleBefore{ 0 };
