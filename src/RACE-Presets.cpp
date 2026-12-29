@@ -2333,25 +2333,25 @@ namespace
 		});
 		return found;
 	}
+}
 
-	// Check the face's diffuse and normal textures, which can reach the renderer after the model
-	bool TexturesReady(RE::NiAVObject* a_face)
-	{
-		const auto ready = [](RE::NiSourceTexture* a_texture) {
-			return !a_texture || a_texture->rendererTexture;
-		};
-		bool all = true;
-		RE::BSVisit::TraverseScenegraphGeometries(a_face, [&](RE::BSGeometry* a_geometry) {
-			auto* lighting = netimmerse_cast<RE::BSLightingShaderProperty*>(a_geometry->GetGeometryRuntimeData().shaderProperty.get());
-			auto* material = lighting ? static_cast<RE::BSLightingShaderMaterialBase*>(lighting->material) : nullptr;
-			if (material && (!ready(material->diffuseTexture.get()) || !ready(material->normalTexture.get()))) {
-				all = false;
-				return RE::BSVisit::BSVisitControl::kStop;
-			}
-			return RE::BSVisit::BSVisitControl::kContinue;
-		});
-		return all;
-	}
+// Check the face's diffuse and normal textures, which can reach the renderer after the model
+bool TexturesReady(RE::NiAVObject* a_face)
+{
+	const auto ready = [](RE::NiSourceTexture* a_texture) {
+		return !a_texture || a_texture->rendererTexture;
+	};
+	bool all = true;
+	RE::BSVisit::TraverseScenegraphGeometries(a_face, [&](RE::BSGeometry* a_geometry) {
+		auto* lighting = netimmerse_cast<RE::BSLightingShaderProperty*>(a_geometry->GetGeometryRuntimeData().shaderProperty.get());
+		auto* material = lighting ? static_cast<RE::BSLightingShaderMaterialBase*>(lighting->material) : nullptr;
+		if (material && (!ready(material->diffuseTexture.get()) || !ready(material->normalTexture.get()))) {
+			all = false;
+			return RE::BSVisit::BSVisitControl::kStop;
+		}
+		return RE::BSVisit::BSVisitControl::kContinue;
+	});
+	return all;
 }
 
 namespace

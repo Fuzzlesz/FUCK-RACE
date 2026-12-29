@@ -23,7 +23,7 @@ public:
 	void AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 
 	bool IsOpen() const;
-	bool CanSwitch() const;  // in RaceMenu, its own or ours open, in versions with one of its own
+	bool CanSwitch() const;         // in RaceMenu, its own or ours open, in versions with one of its own
 	bool HoldsSliderPanel() const;  // open, or RaceMenu's slider panel still sliding back, so it isn't measured part way
 	void Cancel();                  // closed by FUCK, or Esc
 	void Draw();
@@ -41,6 +41,8 @@ private:
 		std::string              search;        // the three, lower case
 		std::vector<std::string> tags;
 		std::string              favourite;     // its key among the favourites: plugin and editor ID, else name, lower case
+		std::string              picturePath;   // its card's, none for a part RaceMenu gives by name alone
+		FUCK::Image              picture;
 	};
 
 	struct PluginFilter
@@ -81,8 +83,8 @@ private:
 	// Shared between drawing and the movie update. Recursive, as FUCK may close the window, a cancel, from within its own draw
 	mutable std::recursive_mutex _lock;
 
-	bool                  _enabled = false;  // RaceMenu has no picker of its own
-	std::optional<double> _askFor;           // the slider asked for
+	bool                  _enabled    = false;  // RaceMenu has no picker of its own
+	std::optional<double> _askFor;              // the slider asked for
 	bool                  _openAsk    = false;  // the replacement menu's
 	bool                  _standingIn = false;  // open for it
 	bool                  _openFailed = false;  // left to its own till that closes
@@ -121,11 +123,17 @@ private:
 	bool              _favouritesOnly   = false;
 	bool              _tagsOpen         = false;
 	bool              _pluginHeaders    = false;  // the list grouped under a header for each plugin, kept in parts.ini
+	bool              _cards            = false;  // pictures in place of names, kept there too
+	int               _cardColumns      = 3;      // cards a row, 2 to 6
+	bool              _picturesAsked    = false;  // this list's, all of them
+	bool              _keepInView       = false;  // the list scrolls to the chosen part, without taking the focus
+	float             _footerHeight     = 0.0f;
+	float             _picturesWidth    = 0.0f;   // the pictures checkbox's, to line it up on the right
 	double            _openedAt         = 0.0;
 	double            _closedAt         = -1.0;
 	bool              _panelsBackAsk    = false;  // RaceMenu's panels to come back, once the picker's faded out
 
 	std::set<std::string>       _favourites;
-	std::map<std::string, bool> _pluginOpen;                // each plugin's header in the list, open until folded
+	std::map<std::string, bool> _pluginOpen;      // each plugin's header in the list, open until folded
 	bool                        _favouritesLoaded = false;
 };

@@ -6,6 +6,7 @@
 #include "RACE-Compat.h"
 #include "RACE-Inputs.h"
 #include "RACE-OpenRaceMenu.h"
+#include "RACE-PartPictures.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
@@ -766,6 +767,8 @@ void RacePartPicker::AddPart(Listing& a_listing, std::uint32_t a_index, const RE
 	part.original  = InheritUnisexyTags(a_headPart, part.editorID, part.plugin, part.tags);
 	part.search    = Lower(std::format("{}\n{}\n{}", part.name, part.editorID, part.plugin));
 	part.favourite = Lower(std::format("{}|{}", part.plugin, part.editorID.empty() ? part.name : part.editorID));
+
+	part.picturePath = RacePartPictures::PathFor(part.plugin, part.editorID.empty() ? part.name : part.editorID);
 	if (!part.plugin.empty())
 		a_listing.plugins.insert(part.plugin);
 	a_listing.parts.push_back(std::move(part));
@@ -874,7 +877,9 @@ void RacePartPicker::Start(Listing a_listing, const std::string& a_title, double
 	_search.clear();
 	_searchActive     = false;
 	_scrollToSelected = true;
+	_keepInView       = false;
 	_comparing        = false;
+	_picturesAsked    = false;
 	if (!std::exchange(_favouritesLoaded, true))
 		LoadFavourites();
 	_openedAt = FUCK::GetTime();
@@ -1017,6 +1022,7 @@ void RacePartPicker::Close()
 	_searchActive  = false;
 	_closedAt      = FUCK::GetTime();
 	_panelsBackAsk = true;  // once the picker's faded out, in the movie update
+	RacePartPictures::GetSingleton()->Stop();
 }
 
 void RacePartPicker::Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index)
@@ -1193,6 +1199,7 @@ void RacePartPicker::OnAdvanceOpenMenu(RE::GFxMovieView* a_movie, RE::GFxValue& 
 		_standingIn   = false;
 		_searchActive = false;
 		_closedAt     = FUCK::GetTime();
+		RacePartPictures::GetSingleton()->Stop();
 	};
 
 	if (ask && !open) {
@@ -1290,6 +1297,7 @@ void RacePartPicker::OnRaceMenuClose()
 	_panelsBackAsk = false;
 	_parts.clear();
 	_plugins.clear();
+	RacePartPictures::GetSingleton()->Stop();
 	RaceColorPicker::GetSingleton()->SetPartTint(std::nullopt);
 }
 
@@ -1346,7 +1354,35 @@ void RacePartPicker::Draw()
 	const ImVec2 avail   = FUCK::GetContentRegionAvail();
 	const float  rightW  = std::max(FUCK::Scale(140.0f), avail.x * 0.38f);
 	const float  leftW   = std::max(FUCK::Scale(140.0f), avail.x - rightW - spacing);
-	const float  columnH = std::max(line * 6.0f, avail.y - line * 2.4f);
+	if (_footerHeight <= 0.0f)
+		_footerHeight = line * 3.6f;
+	const float  columnH = std::max(line * 6.0f, avail.y - _footerHeight);  // what's under them as it measured last frame
+
+	// Whether parts show as pictures, and how many a row
+	const bool onPad        = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
+	const auto drawPictures = [&](bool a_labelLeft) {
+		if (!FUCK::Checkbox("$RACE_PartsCards"_T, &_cards, false, a_labelLeft))
+			return;
+		_keepInView    = true;
+		_picturesAsked = false;
+		if (!_cards)
+			RacePartPictures::GetSingleton()->Stop();
+		SaveFavourites();
+	};
+	const auto drawPerRow = [&](float a_width) {
+		std::vector<std::string> sizes;
+		for (int columns = 2; columns <= 6; ++columns)
+			sizes.push_back(std::format("{} {}", columns, "$RACE_PresetPerRow"_T));
+		int at = _cardColumns - 2;
+		FUCK::SetNextItemWidth(a_width);
+		if (FUCK::EnumStepper("##RACE_PartCardSize", &at, sizes, false)) {
+			_cardColumns = std::clamp(at + 2, 2, 6);
+			_keepInView  = true;
+			SaveFavourites();
+		}
+		if (FUCK::IsItemHovered())
+			FUCK::SetTooltip("$RACE_PresetCardSize"_T);
+	};
 
 	std::size_t                  shown              = 0;
 	const Part*                  chosenPart         = nullptr;
@@ -1379,6 +1415,9 @@ void RacePartPicker::Draw()
 		FUCK::BeginStickyList("##RACE_PartList", ImVec2(0.0f, 0.0f));
 		partsPane = FUCK::BeginNavPane();
 		const bool listAppearing = FUCK::IsWindowAppearing();
+		// A click ends the wait for the chosen part to show, as the list takes the focus till then
+		if (settled && FUCK::IsMouseDown(ImGuiMouseButton_Left))
+			_scrollToSelected = false;
 		if (searchSubmitted || (_scrollToSelected && !focusSearch && !_searchActive)) {
 			FUCK::SetWindowFocus();
 			FUCK::SetNavCursorVisible(true);
@@ -1388,9 +1427,9 @@ void RacePartPicker::Draw()
 		const ImVec4 initial = ImVec4(0.98f, 0.86f, 0.35f, 1.0f);  // the part it opened on
 
 		// Group matching parts in the same case-insensitive plugin order as the filters
-		std::vector<std::pair<std::string, std::vector<const Part*>>> groups;
-		std::vector<std::uint32_t>                                    visible;
-		for (const auto& part : _parts) {
+		std::vector<std::pair<std::string, std::vector<Part*>>> groups;
+		std::vector<std::uint32_t>                              visible;
+		for (auto& part : _parts) {
 			if (part.index == _selected)
 				chosenPart = &part;
 			const bool matchesTags = std::ranges::all_of(_tags, [&](const TagFilter& tag) {
@@ -1401,7 +1440,7 @@ void RacePartPicker::Draw()
 				continue;
 			// One group without headers, preserving the parts list's order
 			const std::string& key = _pluginHeaders ? part.plugin : kNoGroup;
-			auto               it  = std::ranges::find(groups, key, &std::pair<std::string, std::vector<const Part*>>::first);
+			auto               it  = std::ranges::find(groups, key, &std::pair<std::string, std::vector<Part*>>::first);
 			if (it == groups.end())
 				it = groups.insert(groups.end(), { key, {} });
 			it->second.push_back(&part);
@@ -1413,67 +1452,147 @@ void RacePartPicker::Draw()
 		const bool focusFirst = searchSubmitted && std::ranges::find(visible, _selected) == visible.end();
 		bool       focusRow   = searchSubmitted;
 
-		// The rows of a group, or of the whole list without headers. Each a favourite row, its star toggled by a click on it or the pad's
-		// Y, the part it opened on marked by its colour rather than the highlight
-		const auto DrawRows = [&](const std::vector<const Part*>& a_rows) {
-			for (const Part* part : a_rows) {
-				FUCK::PushID(static_cast<int>(part->index));
-				const bool chosen    = part->index == _selected;
-				const bool start     = part->index == _initialRow;
-				const bool wasFav    = _favourites.contains(part->favourite);
-				bool       favourite = wasFav;
+		// A part as its picture. The one it opened on is marked by the colour of its name
+		const auto DrawCard = [&](Part& a_part, float a_side, bool a_chosen, bool a_start, bool a_favourite) {
+			using State = RacePartPictures::State;
+			auto state  = State::kFailed;
+			if (a_part.formID && !a_part.picturePath.empty())
+				state = RacePartPictures::GetSingleton()->Ask(a_part.formID, a_part.picturePath);
+			if (state == State::kReady && a_part.picture.GetState() == FUCK::ImageState::kNone) {
+				FUCK::ImageRequest request;
+				request.path   = a_part.picturePath.c_str();
+				a_part.picture = FUCK::Image::Request(request);
+			}
+
+			FUCK::CardDesc desc;
+			desc.id        = "##RACE_PartCard";
+			desc.name      = a_part.name.c_str();
+			desc.image     = state == State::kReady ? a_part.picture.operator void*() : nullptr;
+			desc.state     = state == State::kWaiting ? FUCK::ImageState::kLoading : FUCK::ImageState::kNone;
+			desc.glyph     = state == State::kFailed ? ICON_FA_BAN : nullptr;
+			desc.side      = a_side;
+			desc.selected  = a_chosen;
+			desc.showStar  = true;
+			desc.favourite = a_favourite;
+			if (a_start)
+				desc.nameColor = initial;
+			if (state == State::kReady)
+				desc.tooltipPicture = std::round(256.0f * FUCK::GetResolutionScale());
+			return FUCK::Card(desc);
+		};
+
+		// A part as a card that wide, or as a row when it's 0. Its star is toggled by a click on it or the pad's Y, and in a row the part it
+		// opened on is marked by its colour rather than the highlight
+		const auto DrawPart = [&](Part* part, float a_side) {
+			FUCK::PushID(static_cast<int>(part->index));
+			const bool chosen    = part->index == _selected;
+			const bool start     = part->index == _initialRow;
+			const bool wasFav    = _favourites.contains(part->favourite);
+			bool       favourite = wasFav;
+			bool       pressed;
+			if (a_side > 0.0f) {
+				const auto card = DrawCard(*part, a_side, chosen, start, wasFav);
+				pressed         = card.clicked;
+				favourite       = card.favouriteAsked != wasFav;
+			} else {
 				if (start)
 					FUCK::PushStyleColor(ImGuiCol_Text, initial);
-				const bool pressed = FUCK::FavouriteSelectable(part->name.c_str(), chosen && !start, &favourite);
+				pressed = FUCK::FavouriteSelectable(part->name.c_str(), chosen && !start, &favourite);
 				if (start)
 					FUCK::PopStyleColor();
-				if (favourite != wasFav) {
-					if (favourite)
-						_favourites.insert(part->favourite);
-					else
-						_favourites.erase(part->favourite);
-					FUCK::SetFavourite(kFavouritesList, part->favourite.c_str(), favourite);
-				}
-
-				// A press on the one chosen takes it, as do E, Enter, the pad's A, and Accept
-				if (pressed && settled && !searchSubmitted) {
-					if (chosen) {
-						_acceptAsk = part->index;
-					} else {
-						_selected   = part->index;
-						_previewAsk = part->index;
-					}
-				}
-				if (FUCK::IsItemFocused())
-					focused = part->index;
-
-				// Its editor ID, when it differs from its name, and its plugin
-				if (FUCK::IsItemHovered()) {
-					auto tip = part->editorID.empty() || part->editorID == part->name ? part->plugin : std::format("{}\n{}", part->editorID, part->plugin);
-					if (start)
-						tip = std::format("{}{}{}", tip, tip.empty() ? "" : "\n", "$RACE_PartsStarting"_T);
-					if (!tip.empty())
-						FUCK::SetTooltip(tip.c_str());
-				}
-				// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
-				if (chosen && _scrollToSelected && !focusSearch && !_searchActive) {
-					if (!FUCK::IsItemFocused())
-						FUCK::SetKeyboardFocusHere(-1);
-					FUCK::SetScrollHereY(0.5f);
-					// On first open the child gets its scroll range and the focus request lands on the next frame
-					_scrollToSelected = listAppearing;
-				}
-				if (focusRow && (chosen || focusFirst)) {
-					FUCK::SetKeyboardFocusHere(-1);
-					focusRow = false;
-				}
-				FUCK::PopID();
 			}
+			if (favourite != wasFav) {
+				if (favourite)
+					_favourites.insert(part->favourite);
+				else
+					_favourites.erase(part->favourite);
+				FUCK::SetFavourite(kFavouritesList, part->favourite.c_str(), favourite);
+			}
+
+			// A press on the one chosen takes it, as do E, Enter, the pad's A, and Accept
+			if (pressed && settled && !searchSubmitted) {
+				if (chosen) {
+					_acceptAsk = part->index;
+				} else {
+					_selected   = part->index;
+					_previewAsk = part->index;
+				}
+			}
+			if (FUCK::IsItemFocused())
+				focused = part->index;
+
+			// Its name, its editor ID when that differs, and its plugin
+			if (FUCK::IsItemHovered()) {
+				auto tip = part->name;
+				if (!part->editorID.empty() && part->editorID != part->name)
+					tip += "\n" + part->editorID;
+				if (!part->plugin.empty())
+					tip += "\n" + part->plugin;
+				if (start)
+					tip = std::format("{}{}{}", tip, tip.empty() ? "" : "\n", "$RACE_PartsStarting"_T);
+				if (!tip.empty())
+					FUCK::SetTooltip(tip.c_str());
+			}
+			// The keys and the pad go on from the chosen row, so their highlight and the choice's stay together
+			if (chosen && _scrollToSelected && !focusSearch && !_searchActive) {
+				if (!FUCK::IsItemFocused())
+					FUCK::SetKeyboardFocusHere(-1);
+				FUCK::SetScrollHereY(0.5f);
+				// On first open the child gets its scroll range and the focus request lands on the next frame
+				_scrollToSelected = listAppearing;
+			}
+			if (chosen && !_cards && std::exchange(_keepInView, false))
+				FUCK::SetScrollHereY(0.5f);
+			if (focusRow && (chosen || focusFirst)) {
+				FUCK::SetKeyboardFocusHere(-1);
+				focusRow = false;
+			}
+			FUCK::PopID();
 		};
+
+		const auto DrawParts = [&](const std::vector<Part*>& a_parts) {
+			if (!_cards) {
+				for (auto* part : a_parts)
+					DrawPart(part, 0.0f);
+				return;
+			}
+
+			// The least width that fits this many a row, measured as CardGrid does
+			const auto  gap   = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing);
+			const float avail = FUCK::GetContentRegionAvail().x;
+			const float edge  = FUCK::GetWindowPos().x + FUCK::GetWindowSize().x - FUCK::GetCursorScreenPos().x -
+			                   FUCK::GetStyleVarVec(ImGuiStyleVar_WindowPadding).x - FUCK::GetStyleVar(ImGuiStyleVar_ScrollbarSize);
+			const float width = edge > 0.0f && edge < avail ? edge : avail;
+			const float side  = std::max(FUCK::Scale(24.0f), (width + gap.x) / static_cast<float>(_cardColumns) - gap.x - 0.5f);
+			FUCK::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap.x, std::max(gap.x, gap.y)));
+			const float top = FUCK::GetCursorScreenPos().y;
+			FUCK::CardGrid(a_parts.size(), side, 1.0f, true, [&](std::size_t a_index, float a_side) { DrawPart(a_parts[a_index], a_side); });
+
+			// Cards out of view aren't drawn, so the chosen one is scrolled to before it can take the focus. By the rows' height as
+			// drawn, as half a pixel out on each adds up over hundreds
+			const auto at = std::ranges::find(a_parts, _selected, &Part::index);
+			if (at != a_parts.end() && (focusRow || std::exchange(_keepInView, false) || (_scrollToSelected && !focusSearch && !_searchActive))) {
+				const auto  columns = static_cast<std::size_t>(_cardColumns);
+				const float rowH    = (FUCK::GetCursorScreenPos().y - top) / static_cast<float>((a_parts.size() + columns - 1) / columns);
+				const float y       = top - FUCK::GetWindowPos().y + FUCK::GetScrollY() + rowH * static_cast<float>((at - a_parts.begin()) / _cardColumns);
+				FUCK::SetScrollY(std::max(0.0f, y - (FUCK::GetWindowSize().y - rowH) * 0.5f));
+			}
+			FUCK::PopStyleVar();
+		};
+
+		// All of this list's made, whatever's filtered out, so they're there by the time they're scrolled to
+		if (_cards && !std::exchange(_picturesAsked, true)) {
+			std::vector<RacePartPictures::Asked> asked;
+			for (const auto& part : _parts) {
+				if (part.formID && !part.picturePath.empty())
+					asked.push_back({ part.formID, part.picturePath });
+			}
+			RacePartPictures::GetSingleton()->AskAll(std::move(asked));
+		}
 
 		for (auto& [plugin, rows] : groups) {
 			if (!_pluginHeaders) {
-				DrawRows(rows);
+				DrawParts(rows);
 				continue;
 			}
 			// The chosen part's group opens to show it, once, as the picker opens or a random one's picked
@@ -1484,7 +1603,7 @@ void RacePartPicker::Draw()
 			// FUCK cuts a long name short to clear the count, with the whole of it in a tooltip
 			const std::string name = plugin.empty() ? std::string("?") : plugin;
 			if (FUCK::StickyHeader(name.c_str(), &open, static_cast<int>(rows.size()), 0))
-				DrawRows(rows);
+				DrawParts(rows);
 		}
 
 		// Preview where keyboard or pad focus lands, a frame after the press. A click on the row already selects it.
@@ -1496,6 +1615,10 @@ void RacePartPicker::Draw()
 		}
 		if (settled || (focused && *focused == _selected))
 			_navFocus = focused;
+
+		// Nothing to scroll to, so the list doesn't go on taking the focus
+		if (settled && !std::ranges::contains(visible, _selected))
+			_scrollToSelected = false;
 
 		// A random one of those showing, other than the one chosen
 		if (_randomAsk && settled) {
@@ -1529,8 +1652,13 @@ void RacePartPicker::Draw()
 		(void)FUCK::Checkbox("$RACE_PartsFavourites"_T, &_favouritesOnly, false, false);
 		if (FUCK::Checkbox("$RACE_PartsPluginHeaders"_T, &_pluginHeaders, false, false))
 			SaveFavourites();
-		// The pad stays in here, so the checkbox to go back to the menu's own is too
-		if ((_standingIn || _hasOwn) && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad) {
+		// The pad stays in here, so the pictures' controls and the checkbox to go back to the menu's own are too
+		if (onPad) {
+			drawPictures(false);
+			if (_cards)
+				drawPerRow(FUCK::GetContentRegionAvail().x);
+		}
+		if ((_standingIn || _hasOwn) && onPad) {
 			auto* settings = RaceSettings::GetSingleton();
 			if (FUCK::Checkbox("$RACE_ReplaceParts"_T, _standingIn ? &settings->widget.replaceOpenParts : &settings->widget.replaceParts, false, false))
 				settings->Save();
@@ -1563,9 +1691,31 @@ void RacePartPicker::Draw()
 	}
 	FUCK::EndChild();
 
+	const float footerTop = FUCK::GetCursorScreenPos().y;
+	if (!onPad) {
+		// How many a row on the left, as in Presets, and the checkbox against the right edge, by its width as last drawn less the
+		// padding FUCK adds past the box
+		const float left        = FUCK::GetCursorScreenPos().x;
+		const float widgetScale = FUCK::GetTextLineHeight() / 30.0f;
+		if (_picturesWidth <= 0.0f)
+			_picturesWidth = FUCK::CalcTextSize("$RACE_PartsCards"_T).x + 8.0f * widgetScale + FUCK::GetFrameHeight();
+		if (_cards)
+			drawPerRow(std::floor(avail.x * 0.36f));
+		else
+			FUCK::Dummy(ImVec2(0.0f, 0.0f));
+		FUCK::SameLine();
+		FUCK::SetCursorScreenPos(ImVec2(left + avail.x - _picturesWidth, FUCK::GetCursorScreenPos().y));
+		drawPictures(true);
+		_picturesWidth = FUCK::GetItemRectSize().x - 16.0f * widgetScale;
+	}
+
 	// How many show, and the chosen part's plugin, under their columns
 	FUCK::AlignTextToFramePadding();
 	FUCK::TextDisabled("%zu", shown);
+	if (const auto pictures = RacePartPictures::GetSingleton()->GetProgress(); pictures.total) {
+		FUCK::SameLine(0.0f, spacing * 2.0f);
+		FUCK::TextDisabled("%s %zu / %zu", "$RACE_PartsMaking"_T, pictures.done, pictures.total);
+	}
 	// The plugin against the right edge, reaching back as far as the count, and only cut short past that
 	if (chosenPart && !chosenPart->plugin.empty()) {
 		const float countEnd = FUCK::GetItemRectMax().x + spacing * 2.0f;
@@ -1580,13 +1730,18 @@ void RacePartPicker::Draw()
 	}
 
 	// The hints on one row, an extra gap left at the right
-	const PanelKeys::Hint hints[] = {
+	const bool                   making      = RacePartPictures::GetSingleton()->GetProgress().total > 0;
+	const std::string            remakeLabel = std::string(making ? "$RACE_PortraitsStop"_T : "$RACE_PartsRemake"_T) + "###RACE_RemakePictures";
+	std::vector<PanelKeys::Hint> hints{
 		{ "$RACE_PartsAccept"_T, PanelKeys::kAccept },
 		{ "$RACE_PartsCancel"_T, PanelKeys::kCancel },
 		{ "$RACE_PartsCompare"_T, PanelKeys::kCompare },
 		{ "$RACE_PartsRandom"_T, PanelKeys::kRandom },
 	};
+	if (_cards)
+		hints.push_back({ remakeLabel.c_str(), PanelKeys::kRemakePortraits, false, making ? "$RACE_PartsRemake"_T : "$RACE_PortraitsStop"_T });
 	const auto hinted = PanelKeys::DrawHintBar(hints, FUCK::GetContentRegionAvail().x - spacing * 3.0f, spacing * 3.0f, _hintScale);
+	_footerHeight = FUCK::GetCursorScreenPos().y - footerTop;
 	if (hinted.clicked == 0 && settled && !searchSubmitted)
 		_acceptAsk = _selected;
 	if (hinted.clicked == 1 && !tabLeavesSearch)
@@ -1594,6 +1749,7 @@ void RacePartPicker::Draw()
 	const bool compareHeld = hinted.held == 2;  // held with the mouse, as with the key
 	if (hinted.clicked == 3 && settled)
 		_randomAsk = true;
+	bool remake = hinted.clicked == 4 && settled;
 
 	if (settled) {
 		// Enter and Esc can end an edit in InputText. Leave that press with the field
@@ -1616,6 +1772,9 @@ void RacePartPicker::Draw()
 		if (!editing && (FUCK::IsKeyPressed(PanelKeys::kRandom.keyboardEvent, false) ||
 		                 (PanelKeys::HasPanelPadFocus() && FUCK::IsKeyPressed(PanelKeys::kRandom.gamepadEvent, false))))
 			_randomAsk = true;
+		if (_cards && !editing && (FUCK::IsKeyPressed(PanelKeys::kRemakePortraits.keyboardEvent, false) ||
+		                           (PanelKeys::HasPanelPadFocus() && FUCK::IsKeyPressed(PanelKeys::kRemakePortraits.gamepadEvent, false))))
+			remake = true;
 
 		// The part it opened on while Compare's held, then back to the one chosen
 		const bool comparing = compareHeld || FUCK::IsKeyDown(PanelKeys::kCompare.keyboardEvent) ||
@@ -1624,6 +1783,14 @@ void RacePartPicker::Draw()
 			_comparing  = comparing;
 			_previewAsk = comparing ? _initial : _selected;
 		}
+	}
+	if (remake && making) {
+		RacePartPictures::GetSingleton()->Pause();
+	} else if (remake) {
+		for (auto& part : _parts)
+			part.picture = {};
+		RacePartPictures::GetSingleton()->Clear();
+		_picturesAsked = false;
 	}
 
 	FUCK::EndDisabled();
@@ -1642,6 +1809,8 @@ void RacePartPicker::LoadFavourites()
 	if (ini.LoadFile(PartsIniPath().c_str()) < 0)
 		return;
 	_pluginHeaders = ini.GetBoolValue("View", "PluginHeaders", false);
+	_cards         = ini.GetBoolValue("View", "Cards", false);
+	_cardColumns   = std::clamp(static_cast<int>(ini.GetLongValue("View", "Columns", 3)), 2, 6);
 }
 
 // The view, as FUCK saves the favourites itself
@@ -1651,6 +1820,10 @@ void RacePartPicker::SaveFavourites() const
 	ini.SetUnicode();
 	if (_pluginHeaders)
 		ini.SetBoolValue("View", "PluginHeaders", true);
+	if (_cards)
+		ini.SetBoolValue("View", "Cards", true);
+	if (_cardColumns != 3)
+		ini.SetLongValue("View", "Columns", _cardColumns);
 	std::error_code ec;
 	fs::create_directories(FUCK::PluginSettings().GetConfigDirectory(), ec);
 	ini.SaveFile(PartsIniPath().c_str());

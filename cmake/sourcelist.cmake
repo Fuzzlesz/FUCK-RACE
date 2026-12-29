@@ -8,6 +8,7 @@ set(sources ${sources}
 	src/RACE-Light.cpp
 	src/RACE-OpenRaceMenu.cpp
 	src/RACE-PartPicker.cpp
+	src/RACE-PartPictures.cpp
 	src/RACE-Presets.cpp
 	src/RACE-Reference.cpp
 	src/RACE-Settings.cpp

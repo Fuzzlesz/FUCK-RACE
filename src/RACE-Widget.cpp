@@ -11,6 +11,7 @@
 #include "RACE-Light.h"
 #include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
+#include "RACE-PartPictures.h"
 #include "RACE-Presets.h"
 #include "RACE-Reference.h"
 #include "RACE-Settings.h"
@@ -165,6 +166,7 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 	_isConfirmingDone = ui && ui->IsMenuOpen(RE::MessageBoxMenu::MENU_NAME);
 
 	RaceLightManager::GetSingleton()->OnAdvanceMovie();
+	RacePartPictures::GetSingleton()->Step();
 
 	if (OpenRaceMenuBackendCompat::IsPresent())
 		return;

@@ -18,6 +18,7 @@ set(headers ${headers}
 	src/RACE-Light.h
 	src/RACE-OpenRaceMenu.h
 	src/RACE-PartPicker.h
+	src/RACE-PartPictures.h
 	src/RACE-Presets.h
 	src/RACE-Reference.h
 	src/RACE-Settings.h

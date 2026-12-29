@@ -2,6 +2,9 @@
 
 #include <future>
 
+// Whether a model's diffuse and normal textures are there to be drawn
+bool TexturesReady(RE::NiAVObject* a_model);
+
 // RaceMenu's Presets tab as a FUCK window: cards with portraits, folders, search, and favourites, in place of RaceMenu's own panel
 class RacePresets : public REX::Singleton<RacePresets>
 {
