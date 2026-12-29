@@ -237,7 +237,7 @@ namespace RaceInventory
 			{
 				if (!a_params.thisPtr)
 					return;
-				a_params.thisPtr->Invoke("FUCK_origUpdateBottomBar", a_params.retVal, a_params.args, a_params.argCount);
+				a_params.thisPtr->Invoke("FUCK_origInventoryBar", a_params.retVal, a_params.args, a_params.argCount);
 
 				RE::GFxValue panel, platform;
 				if (a_params.thisPtr->GetMember("navPanel", &panel) && panel.IsObject())
@@ -247,9 +247,9 @@ namespace RaceInventory
 		};
 
 		RE::GFxValue original, handler;
-		if (a_menu.HasMember("FUCK_origUpdateBottomBar") || !a_menu.GetMember("updateBottomBar", &original) || !original.IsObject())
+		if (a_menu.HasMember("FUCK_origInventoryBar") || !a_menu.GetMember("updateBottomBar", &original) || !original.IsObject())
 			return;
-		a_menu.SetMember("FUCK_origUpdateBottomBar", original);
+		a_menu.SetMember("FUCK_origInventoryBar", original);
 		a_movie->CreateFunction(&handler, new BarHandler());
 		a_menu.SetMember("updateBottomBar", handler);
 		a_menu.Invoke("updateBottomBar", nullptr, nullptr, 0);
