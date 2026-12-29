@@ -1,7 +1,7 @@
 #pragma once
 
 // Lists a slider's head parts by name, with search and a plugin filter. Adds Choose Part on older RaceMenus and stands in for
-// the parts panel on newer ones. The slider's own callback takes each part by its original step
+// the parts panel on newer ones, or for the replacement menu's. The slider's own callback takes each part by its original step
 class RacePartPicker : public REX::Singleton<RacePartPicker>
 {
 public:
@@ -12,6 +12,10 @@ public:
 	void OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 	void OnRaceMenuClose();
 
+	// In place of the replacement menu's picker (OpenRaceMenuCompat), which has made its list
+	void AskForOpen();
+	void OnAdvanceOpenMenu(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
+
 	// A slider asked for, by a press on RaceMenu's list or on Choose Part, from the movie
 	void AskFor(double a_sliderID);
 
@@ -19,6 +23,7 @@ public:
 	void AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 
 	bool IsOpen() const;
+	bool CanSwitch() const;  // in RaceMenu, its own or ours open, in versions with one of its own
 	bool HoldsSliderPanel() const;  // open, or RaceMenu's slider panel still sliding back, so it isn't measured part way
 	void Cancel();                  // closed by FUCK, or Esc
 	void Draw();
@@ -51,6 +56,19 @@ private:
 		bool        on = false;
 	};
 
+	// A slider's parts being gathered
+	struct Listing
+	{
+		std::vector<Part>      parts;
+		std::set<std::string>  plugins;
+		std::vector<TagFilter> tags;
+		std::set<std::string>  tagKeys;
+	};
+	static void AddPart(Listing& a_listing, std::uint32_t a_index, const RE::BGSHeadPart& a_headPart);
+	static void AddFilter(RE::GFxMovieView* a_movie, Listing& a_listing, const std::string& a_name, const std::string& a_label);
+	static void FinishTags(RE::GFxMovieView* a_movie, Listing& a_listing, bool a_haveNative);
+	void        Start(Listing a_listing, const std::string& a_title, double a_at, std::optional<std::uint32_t> a_defaultAt = std::nullopt);
+
 	bool Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID);
 	void Close();  // RaceMenu's panels come back in the movie update, once the picker's faded out
 	void Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index);
@@ -65,6 +83,12 @@ private:
 
 	bool                  _enabled = false;  // RaceMenu has no picker of its own
 	std::optional<double> _askFor;           // the slider asked for
+	bool                  _openAsk    = false;  // the replacement menu's
+	bool                  _standingIn = false;  // open for it
+	bool                  _openFailed = false;  // left to its own till that closes
+	bool                  _hasOwn     = false;  // RaceMenu has a panel to go back to
+	bool                  _replacing  = true;   // the setting, as last seen
+	std::atomic<bool>     _ownOpen{ false };
 
 	// The slider open, and its parts
 	bool                      _open       = false;

@@ -40,6 +40,9 @@ public:
 	// The color picker's, in the same place while either picker's open. On a gamepad it's under ours while that's on
 	bool IsColorsToggleShown() const;
 
+	// The part picker's, in the same place while either picker's open. On a gamepad it's in ours while that's on
+	bool IsPartsToggleShown() const;
+
 	// Lock camera controls while the Done confirmation or name entry is up
 	bool IsCameraInputLocked() const { return _isConfirmingDone || _isNameEntry; }
 

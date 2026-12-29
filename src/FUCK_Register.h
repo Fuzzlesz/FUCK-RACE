@@ -365,15 +365,18 @@ public:
 		auto*      settings = RaceSettings::GetSingleton();
 		const bool colors   = RaceWidget::GetSingleton()->IsColorsToggleShown();
 		bool&      presets  = OpenRaceMenuCompat::IsActive() ? settings->widget.replaceOpenPresets : settings->widget.replacePresets;
-		if (colors ? FUCK::Checkbox("$RACE_ReplaceOpenColors"_T, &settings->widget.replaceOpenColors, false, true) :
-		             FUCK::Checkbox("$RACE_ReplacePresets"_T, &presets, false, true))
+		const bool parts    = RaceWidget::GetSingleton()->IsPartsToggleShown();
+		bool&      picker   = OpenRaceMenuCompat::IsActive() ? settings->widget.replaceOpenParts : settings->widget.replaceParts;
+		bool&      shown    = colors ? settings->widget.replaceOpenColors : parts ? picker : presets;
+		if (FUCK::Checkbox(colors ? "$RACE_ReplaceOpenColors"_T : parts ? "$RACE_ReplaceParts"_T : "$RACE_ReplacePresets"_T, &shown, false, true))
 			settings->Save();
 		FUCK::PopScale();
 	}
 
 	bool IsOpen() const override
 	{
-		return (RaceWidget::GetSingleton()->IsPresetsToggleShown() || RaceWidget::GetSingleton()->IsColorsToggleShown()) &&
+		const auto* widget = RaceWidget::GetSingleton();
+		return (widget->IsPresetsToggleShown() || widget->IsColorsToggleShown() || widget->IsPartsToggleShown()) &&
 		       !RacePresets::GetSingleton()->IsHeadImportDialogOpen();
 	}
 	void SetOpen(bool) override {}

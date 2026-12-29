@@ -193,6 +193,8 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 						RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), openRaceMenu, currentMode);
 						OpenRaceMenuCompat::InstallColorHooks(a_menu->uiMovie.get(), openRaceMenu);
 						RaceColorPicker::GetSingleton()->OnAdvanceOpenMenu(openRaceMenu);
+						OpenRaceMenuCompat::InstallPartHooks(a_menu->uiMovie.get(), openRaceMenu);
+						RacePartPicker::GetSingleton()->OnAdvanceOpenMenu(a_menu->uiMovie.get(), openRaceMenu);
 					}
 				}
 				return;
@@ -395,6 +397,14 @@ bool RaceWidget::IsColorsToggleShown() const
 {
 	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && SKEE64Compat::IsPresent() &&
 	       OpenRaceMenuCompat::IsColorOpen() && !(Prefs().replaceOpenColors && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
+}
+
+bool RaceWidget::IsPartsToggleShown() const
+{
+	const auto* picker = RacePartPicker::GetSingleton();
+	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && SKEE64Compat::IsPresent() &&
+	       (OpenRaceMenuCompat::IsActive() ? OpenRaceMenuCompat::IsPartPickerOpen() : picker->CanSwitch()) &&
+	       !(picker->IsOpen() && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
 }
 
 bool RaceWidget::IsOpen() const

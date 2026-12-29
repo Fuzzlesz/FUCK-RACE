@@ -4,7 +4,9 @@
 #include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
 #include "RACE-Inventory.h"
+#include "RACE-PartPicker.h"
 #include "RACE-Presets.h"
+#include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
 namespace
@@ -12,6 +14,7 @@ namespace
 	std::atomic<bool> g_active{ false };
 	std::atomic<bool> g_panelOpen{ false };
 	std::atomic<bool> g_partsOpen{ false };
+	std::atomic<bool> g_partPicker{ false };
 	std::atomic<bool> g_colorOpen{ false };
 	std::atomic<bool> g_onPresets{ false };
 	std::atomic<bool> g_takesEscape{ false };
@@ -57,6 +60,24 @@ namespace
 			a_object.SetMember(a_method, handler);
 	}
 
+	// What its part picker is run by, which the paint and texture ones use too
+	bool GetPartBrowser(RE::GFxValue& a_menu, RE::GFxValue& a_out)
+	{
+		return a_menu.GetMember("detailBrowser", &a_out) && a_out.IsObject();
+	}
+
+	std::string Text(const RE::GFxValue& a_object, const char* a_name)
+	{
+		RE::GFxValue value;
+		return a_object.GetMember(a_name, &value) && value.IsString() ? value.GetString() : "";
+	}
+
+	std::optional<double> Number(const RE::GFxValue& a_object, const char* a_name)
+	{
+		RE::GFxValue value;
+		return a_object.GetMember(a_name, &value) && value.IsNumber() ? std::optional(value.GetNumber()) : std::nullopt;
+	}
+
 	bool IsSculpting(RE::GFxValue& a_menu)
 	{
 		RE::GFxValue sculpt, session;
@@ -69,6 +90,7 @@ namespace OpenRaceMenuCompat
 	bool IsActive() { return g_active; }
 	bool IsPanelOpen() { return g_panelOpen; }
 	bool IsPartsPanelOpen() { return g_partsOpen; }
+	bool IsPartPickerOpen() { return g_partPicker; }
 	bool IsColorOpen() { return g_colorOpen; }
 	bool IsOnPresetsTab() { return g_onPresets; }
 	bool TakesEscape() { return g_takesEscape; }
@@ -89,6 +111,7 @@ namespace OpenRaceMenuCompat
 		g_active      = false;
 		g_panelOpen   = false;
 		g_partsOpen   = false;
+		g_partPicker  = false;
 		g_colorOpen   = false;
 		g_onPresets   = false;
 		g_takesEscape = false;
@@ -108,6 +131,9 @@ namespace OpenRaceMenuCompat
 		const bool   hasModal = a_menu.GetMember("modal", &modal) && modal.IsObject();
 		const std::string_view opened = hasModal && modal.GetMember("kind", &kind) && kind.IsString() ? kind.GetString() : "";
 		g_partsOpen = opened == "details";
+		RE::GFxValue browser, browsing;
+		g_partPicker = g_partsOpen && GetPartBrowser(a_menu, browser) && browser.GetMember("kind", &browsing) && browsing.IsString() &&
+		               std::string_view(browsing.GetString()) == "part";
 		g_colorOpen = opened == "color";
 		g_onPresets = tab == 1 && !hasModal;
 		g_panelOpen = hasModal || (tab == 1 && !a_ownPresets);
@@ -334,6 +360,79 @@ namespace OpenRaceMenuCompat
 	void CloseColorPicker(RE::GFxValue& a_picker, bool a_accept)
 	{
 		a_picker.Invoke(a_accept ? "apply" : "cancel", nullptr, nullptr, 0);
+	}
+
+	// --- Parts ---
+
+	std::optional<PartList> GetParts(RE::GFxValue& a_menu)
+	{
+		RE::GFxValue browser, items, tags;
+		if (!GetPartBrowser(a_menu, browser) || !browser.GetMember("items", &items) || !items.IsArray())
+			return std::nullopt;
+
+		PartList list;
+		list.title = Text(browser, "title");
+		list.at    = Number(browser, "original").value_or(0.0);
+		for (std::uint32_t i = 0; i < items.GetArraySize(); ++i) {
+			RE::GFxValue item, cache, names;
+			if (!items.GetElement(i, &item) || !item.IsObject())
+				continue;
+			const auto index = Number(item, "index");
+			if (!index || *index < 0.0)
+				continue;
+			auto& part = list.parts.emplace_back(static_cast<std::uint32_t>(*index), 0, Text(item, "name"), Text(item, "source"));
+			if (item.GetMember("cache", &cache) && cache.IsObject())
+				part.formID = static_cast<RE::FormID>(Number(cache, "formId").value_or(0.0));
+			if (item.GetMember("tags", &names) && names.IsArray()) {
+				for (std::uint32_t j = 0; j < names.GetArraySize(); ++j) {
+					if (RE::GFxValue name; names.GetElement(j, &name) && name.IsString())
+						part.tags.emplace_back(name.GetString());
+				}
+			}
+		}
+		if (list.parts.empty())
+			return std::nullopt;
+		if (browser.GetMember("tags", &tags) && tags.IsArray()) {
+			for (std::uint32_t i = 0; i < tags.GetArraySize(); ++i) {
+				if (RE::GFxValue tag; tags.GetElement(i, &tag) && tag.IsObject())
+					list.tags.emplace_back(Text(tag, "name"), Text(tag, "label"));
+			}
+		}
+		return list;
+	}
+
+	bool PreviewPart(RE::GFxValue& a_menu, std::uint32_t a_index, bool a_original)
+	{
+		RE::GFxValue browser, shown, args[2]{ RE::GFxValue(static_cast<double>(a_index)), RE::GFxValue(a_original) };
+		return GetPartBrowser(a_menu, browser) && browser.Invoke("applyPart", &shown, args, 2) && shown.IsBool() && shown.GetBool();
+	}
+
+	void ClosePartPicker(RE::GFxValue& a_menu, std::uint32_t a_index, bool a_accept)
+	{
+		RE::GFxValue browser, accept(a_accept);
+		if (a_accept && GetPartBrowser(a_menu, browser))
+			browser.SetMember("selected", RE::GFxValue(static_cast<double>(a_index)));
+		a_menu.Invoke("closeDialog", nullptr, &accept, 1);  // which applies the one selected, or the original
+		ShowBars(a_menu, true);
+	}
+
+	void ShowOwnPartPicker(RE::GFxValue& a_menu, std::uint32_t a_index)
+	{
+		RE::GFxValue browser;
+		if (!GetPartBrowser(a_menu, browser))
+			return;
+		ShowBars(a_menu, true);
+		browser.SetMember("selected", RE::GFxValue(static_cast<double>(a_index)));
+		browser.Invoke("FUCK_origLoad", nullptr, nullptr, 0);
+	}
+
+	void ReopenPartPicker(RE::GFxValue& a_menu)
+	{
+		RE::GFxValue browser, slider;
+		if (!GetPartBrowser(a_menu, browser) || !browser.Invoke("slider", &slider, nullptr, 0) || !slider.IsObject())
+			return;
+		a_menu.Invoke("closeDialog", nullptr, nullptr, 0);
+		browser.Invoke("open", nullptr, &slider, 1);
 	}
 
 	// --- Presets ---
@@ -734,5 +833,42 @@ namespace OpenRaceMenuCompat
 
 		Wrap(a_movie, colors, "handleInput", "FUCK_origColorInput", new InputHandler());
 		Wrap(a_movie, colors, "onColorApply", "FUCK_origColorApply", new ApplyHandler());
+	}
+
+	void InstallPartHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu)
+	{
+		RE::GFxValue browser;
+		if (!GetPartBrowser(a_menu, browser) || browser.HasMember("FUCK_origLoad"))
+			return;
+
+		// Its list is made by now. Only its panel's left to load, which would go on building previews behind ours
+		class LoadHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				if (!a_params.thisPtr)
+					return;
+				RE::GFxValue menu, ui, modal, kind;
+				if (!RaceSettings::GetSingleton()->widget.replaceOpenParts || Text(*a_params.thisPtr, "kind") != "part" ||
+					!a_params.thisPtr->GetMember("menu", &menu) || !menu.IsObject() || !menu.GetMember("ui", &ui)) {
+					a_params.thisPtr->Invoke("FUCK_origLoad", a_params.retVal, a_params.args, a_params.argCount);
+					return;
+				}
+
+				a_params.movie->CreateObject(&modal);
+				a_params.movie->CreateString(&kind, "details");
+				modal.SetMember("kind", kind);
+				menu.SetMember("modal", modal);
+				for (const char* name : { "settings", "navigation", "details", "dialog" }) {
+					if (RE::GFxValue part; ui.GetMember(name, &part) && part.IsDisplayObject())
+						part.SetMember("_visible", RE::GFxValue(false));
+				}
+				ShowBars(menu, false);
+				RacePartPicker::GetSingleton()->AskForOpen();
+			}
+		};
+
+		Wrap(a_movie, browser, "load", "FUCK_origLoad", new LoadHandler());
 	}
 }

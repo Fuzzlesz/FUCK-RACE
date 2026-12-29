@@ -16,6 +16,8 @@ struct WidgetSettings
 	bool  replacePresets     = true;
 	bool  replaceOpenPresets = false;  // and in place of the replacement menu's (OpenRaceMenuCompat)
 	bool  replaceOpenColors  = false;  // our color picker and swatches in place of the replacement menu's
+	bool  replaceOpenParts   = false;  // and our part picker
+	bool  replaceParts       = true;   // our part picker in place of RaceMenu's own, in versions with one
 	bool  pairPresetHead     = true;
 	bool  matchRaceSex       = true;   // switch to the preset's race and sex before loading it, where that's safe
 };

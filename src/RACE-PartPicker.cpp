@@ -5,6 +5,8 @@
 #include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
 #include "RACE-Inputs.h"
+#include "RACE-OpenRaceMenu.h"
+#include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
 // Glaze's reflection needs external linkage on MSVC.
@@ -609,7 +611,7 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 					return;
 				// Any part slider, the vanilla ones' parts read from the game and RaceMenu's own, such as Face Part, from RaceMenu
 				double sliderID = -1.0;
-				if (a_params.argCount > 0 && a_params.args && IsSliderEntry(a_params.args[0], &sliderID) &&
+				if (RaceSettings::GetSingleton()->widget.replaceParts && a_params.argCount > 0 && a_params.args && IsSliderEntry(a_params.args[0], &sliderID) &&
 					(PartList(RaceMenu(), sliderID) || a_params.args[0].HasMember("GetSliderPartData"))) {
 					RacePartPicker::GetSingleton()->AskFor(sliderID);
 					return;
@@ -622,6 +624,8 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 		RE::GFxValue wrapped;
 		a_movie->CreateFunction(&wrapped, new OpenPanelHandler());
 		a_menuInstance.SetMember("openPartsPanel", wrapped);
+		std::scoped_lock lock(_lock);
+		_hasOwn = true;
 		return;
 	}
 
@@ -742,6 +746,133 @@ void RacePartPicker::AskFor(double a_sliderID)
 		_askFor = a_sliderID;
 }
 
+void RacePartPicker::AddPart(Listing& a_listing, std::uint32_t a_index, const RE::BGSHeadPart& a_headPart)
+{
+	const char* edid = a_headPart.GetFormEditorID();
+	const char* full = a_headPart.GetFullName();
+	Part        part;
+	part.index    = a_index;
+	part.editorID = edid ? edid : "";
+	part.name     = full && *full ? full : part.editorID;
+	if (part.name.empty())
+		part.name = std::format("{:08X}", a_headPart.GetFormID());
+	part.formID = a_headPart.GetFormID();
+	const auto* file = part.editorID.ends_with(kUnisexySuffix) ? PartSourceFile(part.formID) : nullptr;
+	if (!file)
+		file = a_headPart.GetFile(0);
+	if (file)
+		part.plugin = std::string(file->GetFilename());
+	part.kind      = static_cast<std::uint32_t>(a_headPart.type.get());
+	part.original  = InheritUnisexyTags(a_headPart, part.editorID, part.plugin, part.tags);
+	part.search    = Lower(std::format("{}\n{}\n{}", part.name, part.editorID, part.plugin));
+	part.favourite = Lower(std::format("{}|{}", part.plugin, part.editorID.empty() ? part.name : part.editorID));
+	if (!part.plugin.empty())
+		a_listing.plugins.insert(part.plugin);
+	a_listing.parts.push_back(std::move(part));
+}
+
+void RacePartPicker::AddFilter(RE::GFxMovieView* a_movie, Listing& a_listing, const std::string& a_name, const std::string& a_label)
+{
+	if (a_name.empty() || std::ranges::any_of(a_listing.plugins, [&](const std::string& a_plugin) {
+			return _stricmp(a_plugin.c_str(), a_name.c_str()) == 0;
+		}))
+		return;
+	auto key = Lower(a_name);
+	if (!a_listing.tagKeys.insert(key).second)
+		return;
+	const auto translated = TranslateLabel(a_movie, a_label);
+	a_listing.tags.push_back({ std::move(key), translated.empty() || translated.starts_with('$') ? a_name : translated });
+}
+
+void RacePartPicker::FinishTags(RE::GFxMovieView* a_movie, Listing& a_listing, bool a_haveNative)
+{
+	auto& parts = a_listing.parts;
+	auto& tags  = a_listing.tags;
+
+	// Older RaceMenu builds may have no native tag data. Also fill in untagged Unisexy copies.
+	for (auto& part : parts) {
+		const bool copy = part.editorID.ends_with(kUnisexySuffix);
+		if (!part.formID || !part.tags.empty() || (a_haveNative && !copy))
+			continue;
+
+		const auto& files          = GetPartTagFiles();
+		const auto  addAssignments = [&](const auto& a_map, const auto& a_key) {
+			if (const auto found = a_map.find(a_key); found != a_map.end()) {
+				for (const auto& tag : found->second) {
+					if (std::ranges::find(part.tags, tag) == part.tags.end())
+						part.tags.push_back(tag);
+				}
+			}
+		};
+		addAssignments(files.assignments, part.formID);
+		if (part.original)
+			addAssignments(files.assignments, part.original);
+		if (!part.plugin.empty() && !part.editorID.empty()) {
+			const auto prefix   = Lower(part.plugin) + '|';
+			auto       editorID = Lower(part.editorID);
+			addAssignments(files.editorIDs, prefix + editorID);
+			if (copy) {
+				editorID.resize(editorID.size() - kUnisexySuffix.size());
+				addAssignments(files.editorIDs, prefix + editorID);
+			}
+		}
+		if (const auto labels = files.labels.find(part.kind); labels != files.labels.end()) {
+			for (const auto& tag : part.tags) {
+				if (const auto label = labels->second.find(tag); label != labels->second.end())
+					AddFilter(a_movie, a_listing, tag, label->second);
+			}
+		}
+	}
+
+	// A tag pack can declare categories for parts absent from this race or sex's list.
+	std::set<std::string> usedTags;
+	for (const auto& part : parts) {
+		for (const auto& tag : part.tags) {
+			usedTags.insert(tag);
+			if (!a_listing.tagKeys.contains(tag))
+				AddFilter(a_movie, a_listing, tag, tag);
+		}
+	}
+	std::erase_if(tags, [&](const TagFilter& a_tag) { return !usedTags.contains(a_tag.name); });
+
+	// Order hair rows once, before applying search, favourites or plugin grouping. Keep the game's slider index on each row.
+	if (std::ranges::all_of(parts, [](const Part& a_part) { return a_part.kind == kKindHair; })) {
+		std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) {
+			return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+		});
+	}
+}
+
+void RacePartPicker::Start(Listing a_listing, const std::string& a_title, double a_at, std::optional<std::uint32_t> a_defaultAt)
+{
+	_title    = a_title;
+	_parts    = std::move(a_listing.parts);
+	_tags     = std::move(a_listing.tags);
+	_tagsOpen = false;
+	_plugins.clear();
+	for (const auto& name : a_listing.plugins)
+		_plugins.push_back({ name, false });
+	std::ranges::sort(_plugins, [](const PluginFilter& a, const PluginFilter& b) {
+		return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+	});
+	_initial    = static_cast<std::uint32_t>(std::max(0.0, std::round(a_at)));
+	_initialRow = _initial == 0 ? a_defaultAt.value_or(_initial) : _initial;
+	_selected   = _initialRow;
+	_sent       = _initial;
+	_navFocus.reset();
+	_previewAsk.reset();
+	_acceptAsk.reset();
+	_cancelAsk = false;
+	_search.clear();
+	_searchActive     = false;
+	_scrollToSelected = true;
+	_comparing        = false;
+	if (!std::exchange(_favouritesLoaded, true))
+		LoadFavourites();
+	_openedAt = FUCK::GetTime();
+	_open     = true;
+}
+
 bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID)
 {
 	RE::GFxValue itemList, entry, callback;
@@ -752,32 +883,11 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 	std::uint32_t         kind = 0;
 	const auto*           list = PartList(a_menu, a_sliderID, &kind);
 	const auto            ours = list ? std::nullopt : RaceMenuPartList(a_menu, a_movie, a_sliderID);
-	std::vector<Part>     parts;
-	std::set<std::string> plugins;
+	Listing               listing;
+	auto&                 parts   = listing.parts;
+	auto&                 plugins = listing.plugins;
 
-	const auto addPart = [&](std::uint32_t a_index, RE::BGSHeadPart* a_headPart) {
-		const char* edid = a_headPart->GetFormEditorID();
-		const char* full = a_headPart->GetFullName();
-		Part        part;
-		part.index    = a_index;
-		part.editorID = edid ? edid : "";
-		part.name     = full && *full ? full : part.editorID;
-		if (part.name.empty())
-			part.name = std::format("{:08X}", a_headPart->GetFormID());
-		part.formID = a_headPart->GetFormID();
-		const auto* file = part.editorID.ends_with(kUnisexySuffix) ? PartSourceFile(part.formID) : nullptr;
-		if (!file)
-			file = a_headPart->GetFile(0);
-		if (file)
-			part.plugin = std::string(file->GetFilename());
-		part.kind      = static_cast<std::uint32_t>(a_headPart->type.get());
-		part.original  = InheritUnisexyTags(*a_headPart, part.editorID, part.plugin, part.tags);
-		part.search    = Lower(std::format("{}\n{}\n{}", part.name, part.editorID, part.plugin));
-		part.favourite = Lower(std::format("{}|{}", part.plugin, part.editorID.empty() ? part.name : part.editorID));
-		if (!part.plugin.empty())
-			plugins.insert(part.plugin);
-		parts.push_back(std::move(part));
-	};
+	const auto addPart = [&](std::uint32_t a_index, RE::BGSHeadPart* a_headPart) { AddPart(listing, a_index, *a_headPart); };
 
 	// Step 0 is the race's default. If the list has the same part further down, show only that row
 	std::optional<std::uint32_t> defaultAt;
@@ -830,19 +940,7 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 		return false;
 
 	// RaceMenu already resolves mod tag files to the actual parts on this slider.
-	std::vector<TagFilter> tags;
-	std::set<std::string>  tagKeys;
-	const auto             addFilter = [&](const std::string& a_name, const std::string& a_label) {
-		if (a_name.empty() || std::ranges::any_of(plugins, [&](const std::string& a_plugin) {
-				return _stricmp(a_plugin.c_str(), a_name.c_str()) == 0;
-			}))
-			return;
-		auto key = Lower(a_name);
-		if (!tagKeys.insert(key).second)
-			return;
-		const auto translated = TranslateLabel(a_movie, a_label);
-		tags.push_back({ std::move(key), translated.empty() || translated.starts_with('$') ? a_name : translated });
-	};
+	const auto addFilter = [&](const std::string& a_name, const std::string& a_label) { AddFilter(a_movie, listing, a_name, a_label); };
 	bool haveNativeTags = false;
 	if (haveParts) {
 		std::unordered_map<std::uint32_t, Part*> byStep;
@@ -886,93 +984,17 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 		}
 	}
 
-	// Older RaceMenu builds may have no native tag data. Also fill in untagged Unisexy copies.
-	for (auto& part : parts) {
-		const bool copy = part.editorID.ends_with(kUnisexySuffix);
-		if (!part.formID || !part.tags.empty() || (haveNativeTags && !copy))
-			continue;
-
-		const auto& files          = GetPartTagFiles();
-		const auto  addAssignments = [&](const auto& a_map, const auto& a_key) {
-			if (const auto found = a_map.find(a_key); found != a_map.end()) {
-				for (const auto& tag : found->second) {
-					if (std::ranges::find(part.tags, tag) == part.tags.end())
-						part.tags.push_back(tag);
-				}
-			}
-		};
-		addAssignments(files.assignments, part.formID);
-		if (part.original)
-			addAssignments(files.assignments, part.original);
-		if (!part.plugin.empty() && !part.editorID.empty()) {
-			const auto prefix   = Lower(part.plugin) + '|';
-			auto       editorID = Lower(part.editorID);
-			addAssignments(files.editorIDs, prefix + editorID);
-			if (copy) {
-				editorID.resize(editorID.size() - kUnisexySuffix.size());
-				addAssignments(files.editorIDs, prefix + editorID);
-			}
-		}
-		if (const auto labels = files.labels.find(part.kind); labels != files.labels.end()) {
-			for (const auto& tag : part.tags) {
-				if (const auto label = labels->second.find(tag); label != labels->second.end())
-					addFilter(tag, label->second);
-			}
-		}
-	}
-
-	// A tag pack can declare categories for parts absent from this race or sex's list.
-	std::set<std::string> usedTags;
-	for (const auto& part : parts) {
-		for (const auto& tag : part.tags) {
-			usedTags.insert(tag);
-			if (!tagKeys.contains(tag))
-				addFilter(tag, tag);
-		}
-	}
-	std::erase_if(tags, [&](const TagFilter& a_tag) { return !usedTags.contains(a_tag.name); });
-
-	// Order hair rows once, before applying search, favourites or plugin grouping. Keep the game's slider index on each row.
-	if (std::ranges::all_of(parts, [](const Part& a_part) { return a_part.kind == kKindHair; })) {
-		std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) {
-			return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
-		});
-	}
-
 	RE::GFxValue position, text;
-	const double at = entry.GetMember("position", &position) && position.IsNumber() ? position.GetNumber() : 0.0;
+	const double at    = entry.GetMember("position", &position) && position.IsNumber() ? position.GetNumber() : 0.0;
+	const auto   title = entry.GetMember("text", &text) && text.IsString() ? PlainName(TranslateLabel(a_movie, text.GetString())) : "";
 
+	FinishTags(a_movie, listing, haveNativeTags);
 	{
 		std::scoped_lock lock(_lock);
-		_title    = entry.GetMember("text", &text) && text.IsString() ? PlainName(TranslateLabel(a_movie, text.GetString())) : "";
-		_parts    = std::move(parts);
-		_tags     = std::move(tags);
-		_tagsOpen = false;
-		_plugins.clear();
-		for (const auto& name : plugins)
-			_plugins.push_back({ name, false });
-		std::ranges::sort(_plugins, [](const PluginFilter& a, const PluginFilter& b) {
-			return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
-		});
-		_callback         = callback.GetString();
-		_sliderID         = a_sliderID;
-		_kind             = kind;
-		_initial          = static_cast<std::uint32_t>(std::max(0.0, std::round(at)));
-		_initialRow       = _initial == 0 ? defaultAt.value_or(_initial) : _initial;
-		_selected         = _initialRow;
-		_sent             = _initial;
-		_navFocus.reset();
-		_previewAsk.reset();
-		_acceptAsk.reset();
-		_cancelAsk        = false;
-		_search.clear();
-		_searchActive     = false;
-		_scrollToSelected = true;
-		_comparing        = false;
-		if (!std::exchange(_favouritesLoaded, true))
-			LoadFavourites();
-		_openedAt         = FUCK::GetTime();
-		_open             = true;
+		Start(std::move(listing), title, at, defaultAt);
+		_callback = callback.GetString();
+		_sliderID = a_sliderID;
+		_kind     = kind;
 	}
 
 	// Out of the way, as RaceMenu's own panels put them, so the list doesn't show through and its tabs can't be stepped beneath
@@ -1040,15 +1062,27 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 
 	std::optional<double>        askFor;
 	std::optional<std::uint32_t> preview, accept;
-	bool                         cancel = false, open = false;
+	bool                         cancel = false, open = false, handBack = false;
 	{
 		std::scoped_lock lock(_lock);
-		askFor = std::exchange(_askFor, std::nullopt);
-		accept = std::exchange(_acceptAsk, std::nullopt);
-		cancel = std::exchange(_cancelAsk, false);
-		open   = _open;
+		askFor   = std::exchange(_askFor, std::nullopt);
+		accept   = std::exchange(_acceptAsk, std::nullopt);
+		open     = _open;
+		handBack = open && _hasOwn && !RaceSettings::GetSingleton()->widget.replaceParts;
+		cancel   = std::exchange(_cancelAsk, false) || handBack;
 		if (open && _previewAsk && *_previewAsk != _sent && FUCK::GetTime() - _lastSend >= kPreviewGap)
 			preview = std::exchange(_previewAsk, std::nullopt);
+	}
+
+	// Turned on while RaceMenu's own is up, which is cancelled for ours
+	_ownOpen             = IsRaceMenuPanelOpen(a_menuInstance);
+	const bool replacing = RaceSettings::GetSingleton()->widget.replaceParts;
+	if (!std::exchange(_replacing, replacing) && replacing && _ownOpen && !open) {
+		RE::GFxValue panel, entry;
+		double       sliderID = -1.0;
+		if (a_menuInstance.GetMember("partsPanel", &panel) && panel.GetMember("entry", &entry) && IsSliderEntry(entry, &sliderID) &&
+			panel.Invoke("onCancel", nullptr, nullptr, 0))
+			askFor = sliderID;
 	}
 
 	// Release _lock before calling the movie, which can call back into the picker
@@ -1076,6 +1110,13 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 			CallGame(a_movie, callback, { static_cast<double>(initial), sliderID });
 		Close();
 		open = false;
+
+		// Turned off while open, so RaceMenu's own goes up in its place, which hides the same panels
+		RE::GFxValue itemList, entry;
+		if (handBack && FindEntry(a_menuInstance, sliderID, itemList, entry) && a_menuInstance.Invoke("FUCK_origOpenPartsPanel", nullptr, &entry, 1)) {
+			std::scoped_lock lock(_lock);
+			_panelsBackAsk = false;
+		}
 	} else if (open && accept) {
 		Accept(a_movie, a_menuInstance, *accept);
 		open = false;
@@ -1110,10 +1151,128 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 	ReportPartColor(a_menu, a_menuInstance, open);
 }
 
+void RacePartPicker::AskForOpen()
+{
+	std::scoped_lock lock(_lock);
+	_openAsk = true;
+}
+
+void RacePartPicker::OnAdvanceOpenMenu(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu)
+{
+	if (RaceWidget::GetSingleton()->IsJournalOpen()) {
+		_searchActive = false;
+		return;
+	}
+
+	std::optional<std::uint32_t> preview, accept;
+	bool                         ask, cancel, handBack, open;
+	std::uint32_t                initial = 0, selected = 0;
+	{
+		std::scoped_lock lock(_lock);
+		ask      = std::exchange(_openAsk, false);
+		accept   = std::exchange(_acceptAsk, std::nullopt);
+		cancel   = std::exchange(_cancelAsk, false);
+		open     = _open;
+		handBack = open && !RaceSettings::GetSingleton()->widget.replaceOpenParts;
+		initial  = _initial;
+		selected = _selected;
+		if (open && _previewAsk && *_previewAsk != _sent && FUCK::GetTime() - _lastSend >= kPreviewGap)
+			preview = std::exchange(_previewAsk, std::nullopt);
+	}
+	const auto close = [&] {
+		std::scoped_lock lock(_lock);
+		_open         = false;
+		_standingIn   = false;
+		_searchActive = false;
+		_closedAt     = FUCK::GetTime();
+	};
+
+	if (ask && !open) {
+		auto    list = OpenRaceMenuCompat::GetParts(a_menu);
+		Listing listing;
+		bool    haveTags = false;
+		if (list) {
+			for (const auto& item : list->parts) {
+				if (const auto* headPart = item.formID ? RE::TESForm::LookupByID<RE::BGSHeadPart>(item.formID) : nullptr) {
+					AddPart(listing, item.index, *headPart);
+				} else {
+					Part part;
+					part.index     = item.index;
+					part.name      = PlainName(TranslateLabel(a_movie, item.name));
+					part.plugin    = item.plugin;
+					part.search    = Lower(std::format("{}\n{}", part.name, part.plugin));
+					part.favourite = Lower(std::format("{}|{}", part.plugin, part.name));
+					if (!part.plugin.empty())
+						listing.plugins.insert(part.plugin);
+					listing.parts.push_back(std::move(part));
+				}
+				for (const auto& tag : item.tags) {
+					auto& tags = listing.parts.back().tags;
+					auto  key  = Lower(tag);
+					// Each part's plugin is among its tags too, which has a filter of its own
+					if (_stricmp(tag.c_str(), item.plugin.c_str()) != 0 && std::ranges::find(tags, key) == tags.end()) {
+						haveTags = true;
+						tags.push_back(std::move(key));
+					}
+				}
+			}
+			for (const auto& [name, label] : list->tags)
+				AddFilter(a_movie, listing, name, label.empty() ? name : label);
+			FinishTags(a_movie, listing, haveTags);
+
+			std::scoped_lock lock(_lock);
+			Start(std::move(listing), PlainName(TranslateLabel(a_movie, list->title)), list->at);
+			_standingIn = true;
+		} else {
+			_openFailed = true;
+			OpenRaceMenuCompat::ShowOwnPartPicker(a_menu, 0);
+		}
+		return;
+	}
+
+	if (!OpenRaceMenuCompat::IsPartPickerOpen()) {
+		_openFailed = false;
+		if (open) {  // closed by the menu itself
+			close();
+			OpenRaceMenuCompat::ShowBars(a_menu, true);
+		}
+		return;
+	}
+	if (!open) {
+		// Turned on while its own is up
+		if (!_openFailed && RaceSettings::GetSingleton()->widget.replaceOpenParts)
+			OpenRaceMenuCompat::ReopenPartPicker(a_menu);
+		return;
+	}
+
+	if (handBack) {
+		close();
+		OpenRaceMenuCompat::ShowOwnPartPicker(a_menu, selected);
+	} else if (cancel || accept) {
+		close();
+		OpenRaceMenuCompat::ClosePartPicker(a_menu, accept.value_or(initial), !cancel);
+	} else if (preview) {
+		{
+			std::scoped_lock lock(_lock);
+			_sent     = *preview;
+			_lastSend = FUCK::GetTime();
+		}
+		if (!OpenRaceMenuCompat::PreviewPart(a_menu, *preview, *preview == initial)) {
+			close();
+			OpenRaceMenuCompat::ClosePartPicker(a_menu, initial, false);
+		}
+	}
+}
+
 void RacePartPicker::OnRaceMenuClose()
 {
 	std::scoped_lock lock(_lock);
 	_open         = false;
+	_openAsk      = false;
+	_standingIn   = false;
+	_openFailed   = false;
+	_hasOwn       = false;
+	_ownOpen      = false;
 	_searchActive = false;
 	_askFor.reset();
 	_previewAsk.reset();
@@ -1130,6 +1289,12 @@ bool RacePartPicker::IsOpen() const
 {
 	std::scoped_lock lock(_lock);
 	return _open;
+}
+
+bool RacePartPicker::CanSwitch() const
+{
+	std::scoped_lock lock(_lock);
+	return _hasOwn && (_open || _ownOpen);
 }
 
 bool RacePartPicker::HoldsSliderPanel() const
@@ -1356,6 +1521,12 @@ void RacePartPicker::Draw()
 		(void)FUCK::Checkbox("$RACE_PartsFavourites"_T, &_favouritesOnly, false, false);
 		if (FUCK::Checkbox("$RACE_PartsPluginHeaders"_T, &_pluginHeaders, false, false))
 			SaveFavourites();
+		// The pad stays in here, so the checkbox to go back to the menu's own is too
+		if ((_standingIn || _hasOwn) && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad) {
+			auto* settings = RaceSettings::GetSingleton();
+			if (FUCK::Checkbox("$RACE_ReplaceParts"_T, _standingIn ? &settings->widget.replaceOpenParts : &settings->widget.replaceParts, false, false))
+				settings->Save();
+		}
 		if (!_tags.empty()) {
 			FUCK::SetNextItemOpen(_tagsOpen);
 			_tagsOpen = FUCK::TreeNode("$RACE_PartsTags"_T);

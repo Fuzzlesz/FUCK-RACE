@@ -8,6 +8,7 @@ namespace OpenRaceMenuCompat
 	bool IsActive();
 	bool IsPanelOpen();  // its own presets tab, or anything it opens over its menu, e.g. its colour picker
 	bool IsPartsPanelOpen();
+	bool IsPartPickerOpen();  // of those, one of head parts rather than textures
 	bool IsColorOpen();
 	bool IsOnPresetsTab();  // with nothing open over it, whichever browser is up
 	bool TakesEscape();     // Esc goes back a step there, so it's only the Journal's from the sliders
@@ -55,6 +56,28 @@ namespace OpenRaceMenuCompat
 	std::optional<HueSat> GetHueSat(RE::GFxValue& a_picker);
 	void                  CloseColorPicker(RE::GFxValue& a_picker, bool a_accept);
 
+	// Parts. Ours stands in from its slider's button, with its own never loaded, and its dialog still there underneath to preview and close
+	struct ListedPart
+	{
+		std::uint32_t            index;  // the slider's value for it
+		RE::FormID               formID;
+		std::string              name;
+		std::string              plugin;
+		std::vector<std::string> tags;
+	};
+	struct PartList
+	{
+		std::string                                      title;
+		double                                           at = 0.0;  // the slider's value now
+		std::vector<ListedPart>                          parts;
+		std::vector<std::pair<std::string, std::string>> tags;  // each tag's name and label
+	};
+	std::optional<PartList> GetParts(RE::GFxValue& a_menu);
+	bool                    PreviewPart(RE::GFxValue& a_menu, std::uint32_t a_index, bool a_original);  // false once the character's changed
+	void                    ClosePartPicker(RE::GFxValue& a_menu, std::uint32_t a_index, bool a_accept);
+	void                    ShowOwnPartPicker(RE::GFxValue& a_menu, std::uint32_t a_index);  // back to its own, on the part ours was on
+	void                    ReopenPartPicker(RE::GFxValue& a_menu);                          // over to ours, from its own
+
 	// Presets. A load as its own does it, less its return to the sliders: ApplyPreset(), then FinishPreset() once the character's had a moment
 	void ShowPresetBrowser(RE::GFxValue& a_menu, bool a_show);
 	bool IsLoadingPreset(RE::GFxValue& a_menu);  // its own browser part way through a race or sex switch, or a load
@@ -70,4 +93,5 @@ namespace OpenRaceMenuCompat
 	void InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);  // its camera tab, light, bottom bar and race list
 	void InstallPresetHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
 	void InstallColorHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
+	void InstallPartHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
 }
