@@ -341,6 +341,9 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 
 	RaceLightManager::GetSingleton()->OnAdvanceMovie();
 
+	if (OpenRaceMenuBackendCompat::IsPresent())
+		return;
+
 	if (a_menu && a_menu->uiMovie) {
 		RE::GFxValue menuInstance;
 		if (GetMenuInstance(a_menu->uiMovie.get(), menuInstance)) {
@@ -622,6 +625,13 @@ bool RaceWidget::IsOnRaceTab() const
 void RaceWidget::Draw()
 {
 	_windowScale = FUCK::GetWindowScale();
+
+	if (_isRaceMenuOpen && OpenRaceMenuBackendCompat::IsPresent()) {
+		FUCK::PushFontScaled(FUCK::GetFont(FUCK::Font::kLarge), 1.5f * GetClusterScale());
+		FUCK::TextColored(ImVec4(1.0f, 0.1f, 0.1f, 1.0f), "%s", "$RACE_BackendNotSupported"_T);
+		FUCK::PopFont();
+		return;
+	}
 
 	RaceColorPicker::GetSingleton()->CommitRecent();
 

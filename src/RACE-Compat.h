@@ -1,5 +1,10 @@
 #pragma once
 
+namespace OpenRaceMenuBackendCompat
+{
+	inline bool IsPresent() { return GetModuleHandleW(L"OpenRaceMenuBackend.dll") != nullptr; }
+}
+
 namespace SKEE64Compat
 {
 	inline bool g_present = false;
