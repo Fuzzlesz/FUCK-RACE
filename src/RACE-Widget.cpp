@@ -307,7 +307,6 @@ ImVec2 RaceWidget::GetDefaultPos()
 float RaceWidget::GetClusterScale()
 {
 	// Cached from the widget's own window, so the Equip and Light windows can match it
-	constexpr float BASE_SCALE = 0.8f;
 	return BASE_SCALE * GetSingleton()->_windowScale;
 }
 
@@ -559,8 +558,8 @@ bool RaceWidget::IsSystemMenuTakingInput() const
 
 bool RaceWidget::IsPresetsToggleShown() const
 {
-	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && OpenRaceMenuCompat::IsOnPresetsTab() &&
-	       !(Prefs().replaceOpenPresets && FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad);
+	return _isRaceMenuOpen && !_isFittingRoomOpen && !IsSystemMenuTakingInput() && !_uiHidden && SKEE64Compat::IsPresent() &&
+	       (OpenRaceMenuCompat::IsActive() ? OpenRaceMenuCompat::IsOnPresetsTab() : GetCurrentMode() == 1);
 }
 
 bool RaceWidget::IsColorsToggleShown() const
@@ -622,17 +621,8 @@ bool RaceWidget::IsOnRaceTab() const
 	return false;
 }
 
-void RaceWidget::Draw()
+void RaceWidget::UpdateState()
 {
-	_windowScale = FUCK::GetWindowScale();
-
-	if (_isRaceMenuOpen && OpenRaceMenuBackendCompat::IsPresent()) {
-		FUCK::PushFontScaled(FUCK::GetFont(FUCK::Font::kLarge), 1.5f * GetClusterScale());
-		FUCK::TextColored(ImVec4(1.0f, 0.1f, 0.1f, 1.0f), "%s", "$RACE_BackendNotSupported"_T);
-		FUCK::PopFont();
-		return;
-	}
-
 	RaceColorPicker::GetSingleton()->CommitRecent();
 
 	int currentMode = GetCurrentMode();
@@ -701,6 +691,20 @@ void RaceWidget::Draw()
 	s_f11Pressed = f11Down;
 	s_l3Pressed  = l3Down;
 	s_r3Pressed  = r3Down;
+}
+
+void RaceWidget::Draw()
+{
+	_windowScale = FUCK::GetWindowScale();
+
+	if (_isRaceMenuOpen && OpenRaceMenuBackendCompat::IsPresent()) {
+		FUCK::PushFontScaled(FUCK::GetFont(FUCK::Font::kLarge), 1.5f * GetClusterScale());
+		FUCK::TextColored(ImVec4(1.0f, 0.1f, 0.1f, 1.0f), "%s", "$RACE_BackendNotSupported"_T);
+		FUCK::PopFont();
+		return;
+	}
+
+	UpdateState();
 
 	if (!IsVisible()) {
 		// Keep the right anchor in place while RaceMenu fades out its sliders and prepares the picker
@@ -708,6 +712,12 @@ void RaceWidget::Draw()
 			FUCK::Dummy(_lastLayoutSize);
 		return;
 	}
+
+	int  currentMode = GetCurrentMode();
+	auto animManager = RaceAnimManager::GetSingleton();
+	bool showColor   = RaceColorPicker::GetSingleton()->IsFieldOpen();
+	bool partColor   = !showColor && RaceColorPicker::GetSingleton()->HasPartColor();
+	bool openColor   = OpenRaceMenuCompat::IsActive() && RaceColorPicker::GetSingleton()->IsStandingIn();
 
 	if (animManager->IsFrozen()) {
 		auto player = RE::PlayerCharacter::GetSingleton();
@@ -1068,19 +1078,13 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 
 void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_isRaceTab, bool a_reserveRow)
 {
-	const bool openMenu = OpenRaceMenuCompat::IsActive();
-
-	// The presets panel checkbox. OpenRaceMenu usually shows it in a separate window (RacePresetsToggleWindow)
-	const bool presetsBox = GetCurrentMode() == 1 && !_isFittingRoomOpen && SKEE64Compat::IsPresent() && (!openMenu || !IsPresetsToggleShown());
-
-	bool hasCam       = RaceCamera::GetSingleton()->IsCameraModified();
-	bool drawCheckbox = a_isRaceTab || presetsBox;
+	bool hasCam = RaceCamera::GetSingleton()->IsCameraModified();
 
 	float hFov    = 0.0f;
 	float vFov    = 0.0f;
-	bool  drawFov = Prefs().showAdvanced && Prefs().showFov && !drawCheckbox && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
+	bool  drawFov = Prefs().showAdvanced && Prefs().showFov && !a_isRaceTab && RaceCamera::GetSingleton()->GetCurrentFov(hFov, vFov);
 
-	if (!hasCam && !drawCheckbox && !drawFov) {
+	if (!hasCam && !a_isRaceTab && !drawFov) {
 		if (a_reserveRow) {
 			FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(2.0f)));
 			FUCK::Dummy(ImVec2(0.0f, FUCK::GetFrameHeight() + FUCK::Scale(6.0f)));
@@ -1092,14 +1096,11 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 
 	float rowY = FUCK::GetCursorPos().y;
 
-	if (drawCheckbox) {
+	if (a_isRaceTab) {
 		// FUCK leaves a gap above the checkbox but not above the button beside it, so it starts higher by that much
 		FUCK::SetCursorPos(ImVec2(a_rowStartX, rowY - _tuckedRowGap));
 		const float callY = FUCK::GetCursorScreenPos().y;
-		if (presetsBox) {
-			if (FUCK::Checkbox("$RACE_ReplacePresets"_T, openMenu ? &Prefs().replaceOpenPresets : &Prefs().replacePresets, false))
-				SaveSettings();
-		} else if (FUCK::Checkbox("$RACE_HideRaceStats"_T, &Prefs().hideRaceStats, false)) {
+		if (FUCK::Checkbox("$RACE_HideRaceStats"_T, &Prefs().hideRaceStats, false)) {
 			SaveSettings();
 			ToggleRaceStats();
 		}
@@ -1112,7 +1113,7 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 		FUCK::TextDisabled("%s %.1f\u00B0 x %.1f\u00B0", "$RACE_FOV"_T, hFov, vFov);
 	}
 
-	if (drawCheckbox || drawFov) {
+	if (a_isRaceTab || drawFov) {
 		FUCK::SameLine();
 		FUCK::SetCursorPosY(rowY);
 	}
@@ -1135,7 +1136,7 @@ void RaceWidget::DrawCameraReset(float a_comboWidth, float a_rowStartX, bool a_i
 				}
 			}
 		}
-	} else if (drawCheckbox || drawFov) {
+	} else if (a_isRaceTab || drawFov) {
 		FUCK::Dummy(ImVec2(0.0f, FUCK::GetFrameHeight() + FUCK::Scale(6.0f)));
 	}
 }

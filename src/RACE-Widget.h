@@ -8,6 +8,7 @@ public:
 	bool IsOpen() const;
 
 	void Draw();
+	void UpdateState();  // each frame the menu's open, from the widget's window or the one standing in for it
 	void DrawMainPanel();
 	void DrawSculptPanel();
 	void DrawFittingRoomPanel();
@@ -33,8 +34,7 @@ public:
 	// The reference images, which stay up over RaceMenu's part picker too, as a part's picked by looking at them
 	bool AreReferencesVisible() const { return !IsSystemMenuTakingInput() && !_uiHidden && (!_isMenuFaded || _isPartsPanelOpen); }
 
-	// The presets browser's own checkbox, on the replacement menu's presets tab whether or not the browser's on. On a gamepad it's in the
-	// widget while the browser's on
+	// The presets panel's checkbox, in the same place on the Presets tab of either menu
 	bool IsPresetsToggleShown() const;
 
 	// The color picker's, in the same place while either picker's open. On a gamepad it's under ours while that's on
@@ -53,7 +53,8 @@ public:
 	// Widget's starting top-right corner, before the user moves it in FUCK's editor
 	static ImVec2 GetDefaultPos();
 
-	// Base size of the widget and its panels, including the user's resize
+	// Base size of the widget and its panels, then with the user's resize
+	static constexpr float BASE_SCALE = 0.8f;
 	static float GetClusterScale();
 
 	// For a panel that takes the pad, the Presets panel and the part picker: called in its window, it takes focus back from the widget
