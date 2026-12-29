@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RACE-OpenRaceMenu.h"
+#include "RACE-PartPicker.h"
 
 namespace FUCK
 {
@@ -18,9 +19,12 @@ public:
 	bool IsFieldOpen() const;
 	void Draw(float a_width);
 
+	// The textures of the player's face tints of a type, in the order their slider steps through
+	static std::vector<std::string> TintTextures(double a_tintType);
+
 	// While a part's picked, in RaceMenu's own parts panel or ours, the colour that tints it, set each movie update: hair's for hair,
-	// beards, and brows. The widget shows it in place of the field's, sent straight to RaceMenu as no field is open
-	void SetPartTint(std::optional<double> a_tintType);
+	// beards, and brows, or the slot's own for a paint, by its index. The widget shows it in place of the field's, sent straight to RaceMenu as no field is open
+	void SetPartTint(std::optional<double> a_tintType, double a_paintIndex = -1.0);
 	bool HasPartColor() const { return _partTint.load() >= 0.0; }
 	void DrawPartColor(float a_width);
 
@@ -40,8 +44,13 @@ private:
 	void ApplyWhileBusy(RE::GFxValue& a_menuInstance);
 
 	void QueueColor(std::uint32_t a_argb);
-	void UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
-	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha);
+	void UpdatePartColor(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
+	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha, bool a_glow = false);
+
+	// An overlay's glow, under its colour, while its texture's picked or RaceMenu's field has its colour
+	void UpdateGlow(RE::GFxValue& a_menuInstance, bool a_fieldOpen);
+	void QueueGlow();
+	void DrawGlow();
 
 	using HueSat = OpenRaceMenuCompat::HueSat;
 
@@ -57,10 +66,22 @@ private:
 	double _lastApply     = 0.0;
 
 	std::atomic<double>          _partTint{ -1.0 };   // the part colour's tint type, or none
+	std::atomic<double>          _partIndex{ -1.0 };  // the paint's slot, or none for a slider's tint
 	std::atomic<std::uint32_t>   _partArgb{ 0 };      // as RaceMenu has it, for drawing
 	std::optional<std::uint32_t> _partQueued;         // waiting out the pace RaceMenu sends at
 	std::optional<std::uint32_t> _partSent;           // the last sent, kept in recent as the picker closes
 	double                       _partLastSend = 0.0;
+
+	std::atomic<bool>                        _glowShown{ false };
+	std::atomic<std::uint32_t>               _glowArgb{ 0 };          // as RaceMenu has it, for drawing
+	float                                    _glowRgba[4]{ 0.0f, 0.0f, 0.0f, 1.0f };
+	std::optional<std::uint32_t>             _glowLast;
+	std::optional<std::uint32_t>             _pendingGlow;            // under _pendingLock
+	std::optional<std::uint32_t>             _glowQueued;
+	double                                   _glowLastSend = 0.0;
+	std::optional<RacePartPicker::PaintSlot> _glowField;              // the overlay RaceMenu's field is open for
+	std::uint32_t                            _glowBefore = 0;         // to go back to, should it be cancelled
+	std::atomic<bool>                        _fieldAccepted{ false };
 
 	enum class OpenAsk
 	{

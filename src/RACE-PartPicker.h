@@ -1,11 +1,12 @@
 #pragma once
 
-// Lists a slider's head parts by name, with search and a plugin filter. Adds Choose Part on older RaceMenus and stands in for
-// the parts panel on newer ones, or for the replacement menu's. The slider's own callback takes each part by its original step
+// Lists a slider's head parts by name, with search and a plugin filter, or a warpaint or other paint's textures. Adds Choose Part on
+// older RaceMenus and stands in for the panels newer ones have, or for the replacement menu's. The slider's own callback takes each
+// part by its original step
 class RacePartPicker : public REX::Singleton<RacePartPicker>
 {
 public:
-	// Once per movie: wrap openPartsPanel where available, or add a list listener and a Choose Part button
+	// Once per movie: wrap openPartsPanel where available, and add a list listener and a button for the sliders RaceMenu has no panel for
 	void InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 
 	// Open the requested picker and send queued previews, Accept or Cancel after RaceMenu advances
@@ -19,7 +20,18 @@ public:
 	// A slider asked for, by a press on RaceMenu's list or on Choose Part, from the movie
 	void AskFor(double a_sliderID);
 
-	// Add Choose Part after updateBottomBar on older RaceMenu builds, for a supported head-part slider
+	// A paint's place in RaceMenu's list, by its tint type (RaceMenuDefines) and its number among those
+	struct PaintSlot
+	{
+		double tintType;
+		double tintIndex;
+	};
+	void        AskForPaint(PaintSlot a_slot);
+
+	static std::optional<PaintSlot> GetPaintSlot(const RE::GFxValue& a_entry);
+	static bool FindPaint(RE::GFxValue& a_menuInstance, PaintSlot a_slot, RE::GFxValue& a_entry);
+
+	// Add Choose Part after updateBottomBar on older RaceMenu builds, for a supported head-part slider, or Choose Texture for a tint's
 	void AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance);
 
 	bool IsOpen() const;
@@ -43,6 +55,9 @@ private:
 		std::string              favourite;     // its key among the favourites: plugin and editor ID, else name, lower case
 		std::string              picturePath;   // its card's, none for a part RaceMenu gives by name alone
 		FUCK::Image              picture;
+		std::string              texture;       // a paint's, as RaceMenu has it, and its folder as the plugin
+		bool                     tint = false;  // it's a face tint's mask, which its picture shows as one
+		bool                     crop = false;  // its picture's cut to what's painted, as a body's is mostly empty
 	};
 
 	struct PluginFilter
@@ -67,11 +82,17 @@ private:
 		std::set<std::string>  tagKeys;
 	};
 	static void AddPart(Listing& a_listing, std::uint32_t a_index, const RE::BGSHeadPart& a_headPart);
+	static void AddPaint(Listing& a_listing, std::uint32_t a_index, const std::string& a_name, const std::string& a_texture, double a_tintType);
 	static void AddFilter(RE::GFxMovieView* a_movie, Listing& a_listing, const std::string& a_name, const std::string& a_label);
 	static void FinishTags(RE::GFxMovieView* a_movie, Listing& a_listing, bool a_haveNative);
 	void        Start(Listing a_listing, const std::string& a_title, double a_at, std::optional<std::uint32_t> a_defaultAt = std::nullopt);
 
 	bool Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID);
+	bool OpenPaint(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PaintSlot a_slot);
+	bool OpenTint(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID);  // a slider's face tints, as War Paint has
+	bool CanChoose(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID) const;  // by a press on it, where RaceMenu has nothing for one
+	bool HasOther() const { return !_tint && (_hasOwn || _paint); }                      // RaceMenu has a panel of its own for what's open
+	void Send(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index);  // tells the game
 	void Close();  // RaceMenu's panels come back in the movie update, once the picker's faded out
 	void Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index);
 	void ReportPartColor(RE::RaceSexMenu* a_menu, RE::GFxValue& a_menuInstance, bool a_open);
@@ -83,8 +104,9 @@ private:
 	// Shared between drawing and the movie update. Recursive, as FUCK may close the window, a cancel, from within its own draw
 	mutable std::recursive_mutex _lock;
 
-	bool                  _enabled    = false;  // RaceMenu has no picker of its own
-	std::optional<double> _askFor;              // the slider asked for
+	bool                     _enabled = false;  // RaceMenu has no picker of its own
+	std::optional<double>    _askFor;           // the slider asked for
+	std::optional<PaintSlot> _askForPaint;      // or the paint
 	bool                  _openAsk    = false;  // the replacement menu's
 	bool                  _standingIn = false;  // open for it
 	bool                  _openFailed = false;  // left to its own till that closes
@@ -94,17 +116,20 @@ private:
 
 	// The slider open, and its parts
 	bool                      _open       = false;
-	std::string               _title;           // the slider's own name, as RaceMenu shows it
+	std::string               _title;             // the slider's own name, as RaceMenu shows it
 	std::vector<Part>         _parts;
 	std::vector<TagFilter>    _tags;
-	std::vector<PluginFilter> _plugins;         // those with a part here, sorted
-	std::string               _callback;        // the slider's
+	std::vector<PluginFilter> _plugins;           // those with a part here, sorted
+	std::optional<PaintSlot>  _paint;             // RaceMenu's paint it's open for, in place of a slider
+	std::optional<double>     _tint;              // or the type of the face tints a slider steps through
+	double                    _first      = 0.0;  // the slider's value for the first part, -1 where it has none
+	std::string               _callback;          // the slider's
 	double                    _sliderID   = 0.0;
-	std::uint32_t             _kind       = 0;  // which of the game's lists, e.g. 3 for hair
-	std::uint32_t             _initial    = 0;  // the slider's value at open, used for Compare and Cancel
-	std::uint32_t             _initialRow = 0;  // the row marked as the starting part when step 0 has a duplicate
+	std::uint32_t             _kind       = 0;    // which of the game's lists, e.g. 3 for hair
+	std::uint32_t             _initial    = 0;    // the slider's value at open, used for Compare and Cancel
+	std::uint32_t             _initialRow = 0;    // the row marked as the starting part when step 0 has a duplicate
 	std::uint32_t             _selected   = 0;
-	std::uint32_t             _sent       = 0;  // what the game was last told
+	std::uint32_t             _sent       = 0;    // what the game was last told
 
 	// Asked for by the window, sent in the movie update
 	std::optional<std::uint32_t> _previewAsk;
@@ -134,6 +159,6 @@ private:
 	bool              _panelsBackAsk    = false;  // RaceMenu's panels to come back, once the picker's faded out
 
 	std::set<std::string>       _favourites;
-	std::map<std::string, bool> _pluginOpen;      // each plugin's header in the list, open until folded
+	std::map<std::string, bool> _pluginOpen;                // each plugin's header in the list, open until folded
 	bool                        _favouritesLoaded = false;
 };

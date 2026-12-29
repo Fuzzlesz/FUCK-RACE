@@ -64,11 +64,13 @@ namespace OpenRaceMenuCompat
 		std::string              name;
 		std::string              plugin;
 		std::vector<std::string> tags;
+		std::string              texture;  // a paint's or tint's, which has no form
 	};
 	struct PartList
 	{
 		std::string                                      title;
 		double                                           at = 0.0;  // the slider's value now
+		double                                           tintType = 0.0;  // with textures, RaceMenuDefines' type
 		std::vector<ListedPart>                          parts;
 		std::vector<std::pair<std::string, std::string>> tags;  // each tag's name and label
 	};

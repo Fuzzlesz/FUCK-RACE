@@ -14,6 +14,7 @@ namespace
 	// One brown for all, so a picture stays right whatever the player's hair colour
 	const RE::NiColor kHairColour{ 0.55f, 0.40f, 0.28f };
 
+	std::string PaintsDir() { return FUCK::PluginSettings().GetConfigDirectory() + "\\paints"; }
 	std::string PicturesDir() { return FUCK::PluginSettings().GetConfigDirectory() + "\\parts"; }
 
 	// The part's own textures and our hair colour, on a copy of each material, as the loaded model is shared with the game
@@ -88,6 +89,56 @@ std::string RacePartPictures::PathFor(const std::string& a_plugin, const std::st
 		return a_text;
 	};
 	return std::format("{}\\{}\\{}.png", PicturesDir(), safe(a_plugin), safe(a_name));
+}
+
+std::string RacePartPictures::TexturePath(const std::string& a_texture)
+{
+	std::string path = a_texture;
+	std::ranges::replace(path, '/', '\\');
+	path.erase(0, path.find_first_not_of('\\'));
+	if (_strnicmp(path.c_str(), "data\\", 5) == 0)
+		path.erase(0, 5);
+	return _strnicmp(path.c_str(), "textures\\", 9) == 0 ? path : "textures\\" + path;
+}
+
+std::string RacePartPictures::PaintPathFor(double a_tintType, const std::string& a_texture)
+{
+	// RaceMenuDefines' tint types
+	const char* kind = "Face Tints";
+	switch (static_cast<int>(a_tintType)) {
+	case 7:
+		kind = "Warpaints";
+		break;
+	case 256:
+		kind = "Body Paints";
+		break;
+	case 257:
+		kind = "Hand Paints";
+		break;
+	case 258:
+		kind = "Feet Paints";
+		break;
+	case 259:
+		kind = "Face Paints";
+		break;
+	}
+
+	// In folders as the textures are, so two of one name don't share a picture
+	auto path = TexturePath(a_texture).substr(9);
+	std::ranges::replace_if(path, [](unsigned char c) { return c < 0x20 || std::strchr("/:*?\"<>|", c); }, '_');
+	for (auto at = path.find(".."); at != std::string::npos; at = path.find("..", at))
+		path.replace(at, 2, "_");
+	if (path.size() > 4 && _stricmp(path.c_str() + path.size() - 4, ".dds") == 0)
+		path.resize(path.size() - 4);
+	return std::format("{}\\{}\\{}.png", PaintsDir(), kind, path);
+}
+
+void RacePartPictures::ClearPaints()
+{
+	std::error_code ec;
+	fs::remove_all(PaintsDir(), ec);
+	if (ec)
+		logger::warn("Part pictures: couldn't clear {}: {}", PaintsDir(), ec.message());
 }
 
 // Where a part's is up to, looked for on disk the first time

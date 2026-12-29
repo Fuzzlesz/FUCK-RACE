@@ -27,7 +27,12 @@ public:
 
 	static std::string PathFor(const std::string& a_plugin, const std::string& a_name);
 
-	void     AskAll(std::vector<Asked> a_parts);                 // a whole list's, in order, those already there left alone
+	// A paint or tint's texture as it is, whose copy FUCK keeps as the card's loaded
+	static std::string TexturePath(const std::string& a_texture);  // as the game has it, under textures
+	static std::string PaintPathFor(double a_tintType, const std::string& a_texture);
+	static void        ClearPaints();
+
+	void     AskAll(std::vector<Asked> a_parts);  // a whole list's, in order, those already there left alone
 	State    Ask(RE::FormID a_part, const std::string& a_path);  // one in view, which goes ahead of the rest
 	Progress GetProgress() const;
 

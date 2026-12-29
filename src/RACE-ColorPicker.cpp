@@ -94,6 +94,18 @@ namespace
 		return a_menuInstance.Invoke("GetSliderByType", &a_entry, &tintType, 1) && a_entry.IsObject();
 	}
 
+	// RaceMenu's count of the face tints in use, kept as its own colour field keeps it. Overlays have no such limit
+	void CountTint(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_tintType, std::uint32_t a_oldAlpha, std::uint32_t a_newAlpha)
+	{
+		constexpr double FIRST_OVERLAY = 256.0;  // RaceMenuDefines.TINT_TYPE_BODYPAINT
+
+		RE::GFxValue count;
+		if (a_tintType >= FIRST_OVERLAY || (a_oldAlpha == 0) == (a_newAlpha == 0) || !a_movie->GetVariable(&count, "_global.tintCount") || !count.IsNumber())
+			return;
+		a_movie->SetVariable("_global.tintCount", RE::GFxValue(count.GetNumber() + (a_newAlpha ? 1.0 : -1.0)));
+		a_menuInstance.Invoke("UpdateTintCount", nullptr, nullptr, 0);
+	}
+
 	bool FindSliderByID(RE::GFxValue& a_menuInstance, double a_sliderID, RE::GFxValue& a_entry)
 	{
 		RE::GFxValue itemList;
@@ -280,6 +292,7 @@ void RaceColorPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_me
 				std::scoped_lock lock(picker->_pendingLock);
 				picker->_acceptedArgb = FieldArgb(color.GetNumber(), alpha.GetNumber());
 			}
+			RaceColorPicker::GetSingleton()->_fieldAccepted = true;
 			CallOriginal(a_params);
 		}
 	};
@@ -328,7 +341,9 @@ void RaceColorPicker::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_
 	ApplyWhileBusy(a_menuInstance);
 
 	// With no field open, a change made while a part's picked goes to the part's colour
-	UpdatePartColor(a_menuInstance, fieldOpen ? std::nullopt : argb);
+	UpdatePartColor(a_movie, a_menuInstance, fieldOpen ? std::nullopt : argb);
+
+	UpdateGlow(a_menuInstance, fieldOpen);
 
 	// Whatever the field left on a layer's entry (accept or cancel) becomes its colour
 	if (_wasFieldOpen && !fieldOpen) {
@@ -352,12 +367,23 @@ bool RaceColorPicker::GetOpenField(RE::GFxValue& a_colorField) const
 	return movie && widget->GetMenuInstance(movie, menuInstance) && FindOpenField(menuInstance, a_colorField);
 }
 
-void RaceColorPicker::SetPartTint(std::optional<double> a_tintType)
+std::vector<std::string> RaceColorPicker::TintTextures(double a_tintType)
 {
-	_partTint = a_tintType.value_or(-1.0);
+	std::vector<std::string> textures;
+	for (const auto* mask : GetMasks(static_cast<RE::TintMask::Type>(static_cast<std::uint32_t>(a_tintType)))) {
+		const char* path = mask->texture ? mask->texture->textureName.c_str() : nullptr;
+		textures.emplace_back(path ? path : "");
+	}
+	return textures;
 }
 
-void RaceColorPicker::UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb)
+void RaceColorPicker::SetPartTint(std::optional<double> a_tintType, double a_paintIndex)
+{
+	_partIndex = a_tintType ? a_paintIndex : -1.0;
+	_partTint  = a_tintType.value_or(-1.0);
+}
+
+void RaceColorPicker::UpdatePartColor(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb)
 {
 	const double tint = _partTint.load();
 	if (tint < 0.0) {
@@ -370,8 +396,9 @@ void RaceColorPicker::UpdatePartColor(RE::GFxValue& a_menuInstance, std::optiona
 		return;
 	}
 
+	const double paint = _partIndex.load();
 	RE::GFxValue entry;
-	if (!GetColorEntry(a_menuInstance, tint, entry))
+	if (paint >= 0.0 ? !RacePartPicker::FindPaint(a_menuInstance, { tint, paint }, entry) : !GetColorEntry(a_menuInstance, tint, entry))
 		return;
 
 	// Sent as RaceMenu's update timer sends its field's, at its pace, the latest one waiting
@@ -379,9 +406,28 @@ void RaceColorPicker::UpdatePartColor(RE::GFxValue& a_menuInstance, std::optiona
 		_partQueued = a_argb;
 	const double now = FUCK::GetTime();
 	if (_partQueued && now - _partLastSend >= APPLY_INTERVAL) {
-		RE::GFxValue args[2] = { entry, ToNumber(*_partQueued) };
-		entry.SetMember("fillColor", args[1]);
-		a_menuInstance.Invoke("SendPlayerTintBySlider", nullptr, args, 2);
+		const auto color = ToNumber(*_partQueued);
+		if (tint != TINT_TYPE_HAIR)
+			CountTint(a_movie, a_menuInstance, tint, EntryColor(entry) >> 24, *_partQueued >> 24);
+		if (paint >= 0.0) {
+			RE::GFxValue args[3] = { RE::GFxValue(tint), RE::GFxValue(paint), color };
+			entry.SetMember("fillColor", color);
+			a_menuInstance.Invoke("SendPlayerTint", nullptr, args, 3);
+			if (RE::GFxValue itemList; a_menuInstance.GetMember("itemList", &itemList))
+				itemList.Invoke("requestUpdate", nullptr, nullptr, 0);
+		} else {
+			RE::GFxValue args[2] = { entry, color };
+			entry.SetMember("fillColor", color);
+			a_menuInstance.Invoke("SendPlayerTintBySlider", nullptr, args, 2);
+
+			// A slider's tint keeps it for the next texture, as with one from the field
+			for (auto& layer : _tintLayers) {
+				if (layer.tintType == tint) {
+					layer.color = (*_partQueued >> 24) ? _partQueued : std::nullopt;
+					layer.Restore(layer.color ? now + RESTORE_TIMEOUT : 0.0);
+				}
+			}
+		}
 		_partSent     = _partQueued;
 		_partLastSend = now;
 		_partQueued.reset();
@@ -399,7 +445,8 @@ void RaceColorPicker::DrawPartColor(float a_width)
 	}
 
 	// Read back only on outside changes, so our own edits aren't rounded every frame or undone before they're sent. Hair has no alpha
-	const std::uint32_t argb = _partArgb.load() | 0xFF000000;
+	const bool          noAlpha = _partTint.load() == TINT_TYPE_HAIR;
+	const std::uint32_t argb    = _partArgb.load() | (noAlpha ? 0xFF000000 : 0);
 	if (!hasPending && _lastArgb != argb) {
 		UnpackArgb(argb, _rgba);
 		_lastArgb = argb;
@@ -413,15 +460,19 @@ void RaceColorPicker::DrawPartColor(float a_width)
 		FUCK::SeparatorText("$RACE_Color"_T);
 
 		FUCK::SetNextItemWidth(-1.0f);
-		if (FUCK::ColorEdit4("##RacePartColor", _rgba, ImGuiColorEditFlags_NoAlpha)) {
-			_rgba[3] = 1.0f;
+		const float before[4]{ _rgba[0], _rgba[1], _rgba[2], _rgba[3] };
+		if (FUCK::ColorEdit4("##RacePartColor", _rgba, noAlpha ? ImGuiColorEditFlags_NoAlpha : ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+			// An empty paint slot has no alpha, so a colour chosen for one is shown at once
+			if (noAlpha || (before[3] == 0.0f && _rgba[3] == 0.0f && !std::equal(before, before + 3, _rgba)))
+				_rgba[3] = 1.0f;
 			QueueColor(PackArgb(_rgba));
 		}
 
 		auto& colors = RaceSettings::GetSingleton()->color;
-		DrawPalette(colors.swatches, "##PartSwatches", "$RACE_ColorSwatches"_T, true);
+		DrawPalette(colors.swatches, "##PartSwatches", "$RACE_ColorSwatches"_T, noAlpha);
 		if (!colors.recent.Empty())
-			DrawPalette(colors.recent, "##PartRecent", "$RACE_ColorRecent"_T, true);
+			DrawPalette(colors.recent, "##PartRecent", "$RACE_ColorRecent"_T, noAlpha);
+		DrawGlow();
 
 		FUCK::EndTable();
 	}
@@ -890,14 +941,16 @@ void RaceColorPicker::QueueColor(std::uint32_t a_argb)
 	_pendingHueSat.reset();
 }
 
-void RaceColorPicker::DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha)
+void RaceColorPicker::DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha, bool a_glow)
 {
 	FUCK::SeparatorText(a_title);
 
 	auto swatchFlags = a_noAlpha ? FUCK::ColorEditFlags::kNoAlpha : FUCK::ColorEditFlags::kNone;
-	auto result      = a_palette.Draw(a_id, _rgba, 0.0f, swatchFlags);
+	auto result      = a_palette.Draw(a_id, a_glow ? _glowRgba : _rgba, 0.0f, swatchFlags);
 
-	if (result.picked) {
+	if (result.picked && a_glow) {
+		QueueGlow();
+	} else if (result.picked) {
 		if (a_noAlpha) {
 			_rgba[3] = 1.0f;
 		}
@@ -906,6 +959,102 @@ void RaceColorPicker::DrawPalette(FUCK::ColorPalette& a_palette, const char* a_i
 	if (result.changed) {
 		RaceSettings::GetSingleton()->SaveColors();
 	}
+}
+
+void RaceColorPicker::UpdateGlow(RE::GFxValue& a_menuInstance, bool a_fieldOpen)
+{
+	constexpr double FIRST_OVERLAY = 256.0;  // RaceMenuDefines.TINT_TYPE_BODYPAINT
+
+	std::optional<std::uint32_t> argb;
+	{
+		std::scoped_lock lock(_pendingLock);
+		argb = std::exchange(_pendingGlow, std::nullopt);
+	}
+
+	const auto glowOf = [](RE::GFxValue& a_entry) {
+		RE::GFxValue glow;
+		return a_entry.GetMember("glowColor", &glow) && glow.IsNumber() ? ToArgb(glow.GetNumber()) : 0xFF000000;
+	};
+	const auto send = [&](RacePartPicker::PaintSlot a_slot, RE::GFxValue& a_entry, std::uint32_t a_glow) {
+		RE::GFxValue args[3] = { RE::GFxValue(a_slot.tintType), RE::GFxValue(a_slot.tintIndex), ToNumber(a_glow) };
+		a_entry.SetMember("glowColor", args[2]);
+		a_menuInstance.Invoke("SendPlayerGlow", nullptr, args, 3);
+	};
+
+	// The overlay whose colour's shown. RaceMenu's field does the glow itself once it's switched over to it
+	std::optional<RacePartPicker::PaintSlot> slot;
+	RE::GFxValue                             field, entry, mode;
+	if (a_fieldOpen) {
+		if (a_menuInstance.GetMember("colorField", &field) && field.GetMember("mode", &mode) && mode.IsString() && std::string_view(mode.GetString()) == "tint" &&
+			field.GetMember("entry", &entry))
+			slot = RacePartPicker::GetPaintSlot(entry);
+	} else if (const double paint = _partIndex.load(); paint >= 0.0 && _partTint.load() >= 0.0) {
+		slot = RacePartPicker::PaintSlot{ _partTint.load(), paint };
+	}
+	if (slot && (slot->tintType < FIRST_OVERLAY || !RacePartPicker::FindPaint(a_menuInstance, *slot, entry)))
+		slot.reset();
+
+	// One the field's cancel should undo, as its own colour's undone
+	if (a_fieldOpen && !_wasFieldOpen) {
+		_fieldAccepted = false;
+		_glowField     = slot;
+		_glowBefore    = slot ? glowOf(entry) : 0;
+	} else if (a_fieldOpen && !slot) {
+		_glowField.reset();
+	} else if (!a_fieldOpen) {
+		RE::GFxValue changed;
+		if (const auto was = std::exchange(_glowField, std::nullopt); was && !_fieldAccepted && RacePartPicker::FindPaint(a_menuInstance, *was, changed) && glowOf(changed) != _glowBefore)
+			send(*was, changed, _glowBefore);
+	}
+
+	_glowShown = slot.has_value();
+	if (!slot) {
+		_glowQueued.reset();
+		return;
+	}
+
+	if (argb)
+		_glowQueued = argb;
+	const double now = FUCK::GetTime();
+	if (_glowQueued && now - _glowLastSend >= APPLY_INTERVAL) {
+		send(*slot, entry, *_glowQueued);
+		_glowLastSend = now;
+		_glowQueued.reset();
+	}
+	_glowArgb = _glowQueued.value_or(glowOf(entry));
+}
+
+void RaceColorPicker::QueueGlow()
+{
+	const auto argb = PackArgb(_glowRgba);
+	if (_glowLast == argb)
+		return;
+	_glowLast = argb;
+
+	std::scoped_lock lock(_pendingLock);
+	_pendingGlow = argb;
+}
+
+void RaceColorPicker::DrawGlow()
+{
+	if (!_glowShown)
+		return;
+
+	bool hasPending;
+	{
+		std::scoped_lock lock(_pendingLock);
+		hasPending = _pendingGlow.has_value();
+	}
+	if (const auto argb = _glowArgb.load(); !hasPending && _glowLast != argb) {
+		UnpackArgb(argb, _glowRgba);
+		_glowLast = argb;
+	}
+
+	FUCK::SeparatorText("$RACE_Glow"_T);
+	FUCK::SetNextItemWidth(-1.0f);
+	if (FUCK::ColorEdit4("##RaceGlow", _glowRgba, ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf))
+		QueueGlow();
+	DrawPalette(RaceSettings::GetSingleton()->color.swatches, "##GlowSwatches", "$RACE_GlowSwatches"_T, false, true);
 }
 
 void RaceColorPicker::Draw(float a_width)
@@ -953,6 +1102,7 @@ void RaceColorPicker::Draw(float a_width)
 		if (!colors.recent.Empty()) {
 			DrawPalette(colors.recent, "##Recent", "$RACE_ColorRecent"_T, noAlpha);
 		}
+		DrawGlow();
 
 		FUCK::EndTable();
 	}

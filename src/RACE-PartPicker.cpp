@@ -557,12 +557,36 @@ namespace
 		return !HasColor(a_entry) && (PartList(menu, a_sliderID) || RaceMenuPartList(menu, a_movie, a_sliderID, true).has_value());
 	}
 
-	// RaceMenu's own parts panel, in newer RaceMenus
-	bool IsRaceMenuPanelOpen(RE::GFxValue& a_menuInstance)
+	// RaceMenu's own parts panel, in newer RaceMenus, or its makeupPanel
+	bool IsRaceMenuPanelOpen(RE::GFxValue& a_menuInstance, const char* a_name = "partsPanel")
 	{
 		RE::GFxValue panel, visible;
-		return a_menuInstance.GetMember("partsPanel", &panel) && panel.IsDisplayObject() && panel.GetMember("_visible", &visible) &&
+		return a_menuInstance.GetMember(a_name, &panel) && panel.IsDisplayObject() && panel.GetMember("_visible", &visible) &&
 		       visible.IsBool() && visible.GetBool();
+	}
+
+	std::string GetText(const RE::GFxValue& a_object, const char* a_name)
+	{
+		RE::GFxValue value;
+		return a_object.GetMember(a_name, &value) && value.IsString() ? value.GetString() : "";
+	}
+
+	// A texture's file name without its folders or extension, as RaceMenu shows it in its list
+	std::string FileStem(const std::string& a_texture)
+	{
+		const auto at   = a_texture.find_last_of("\\/");
+		const auto name = at == std::string::npos ? a_texture : a_texture.substr(at + 1);
+		return name.substr(0, name.rfind('.'));
+	}
+
+	// The type of face tint whose textures a slider steps through, by RaceMenuDefines: its War Paint and Dirt sliders, whose colours
+	// have a slider each. The others have their colour on the same row
+	std::optional<double> TintSliderType(RE::GFxValue& a_entry)
+	{
+		double sliderID = -1.0;
+		if (!IsSliderEntry(a_entry, &sliderID))
+			return std::nullopt;
+		return sliderID == 7.0 ? std::optional(7.0) : sliderID == 4.0 ? std::optional(14.0) : std::nullopt;
 	}
 
 	const std::string kNoGroup = "##all";  // the one group the list has without plugin headers
@@ -599,6 +623,34 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 	if (a_menuInstance.HasMember("FUCK_origUpdateBottomBar") || a_menuInstance.HasMember("FUCK_origOpenPartsPanel"))
 		return;
 
+	// Its paints' textures, from a press on the list and from Choose Texture, in every version
+	RE::GFxValue openMakeupPanel;
+	if (a_menuInstance.GetMember("openMakeupPanel", &openMakeupPanel) && openMakeupPanel.IsObject()) {
+		class OpenMakeupHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				if (!a_params.thisPtr)
+					return;
+				RE::GFxValue list;
+				if (RaceSettings::GetSingleton()->widget.replaceParts && a_params.argCount > 0 && a_params.args) {
+					auto& entry = a_params.args[0];
+					if (const auto slot = RacePartPicker::GetPaintSlot(entry); slot && entry.Invoke("GetTextureList", &list, a_params.thisPtr, 1) && list.IsArray()) {
+						RacePartPicker::GetSingleton()->AskForPaint(*slot);
+						return;
+					}
+				}
+				a_params.thisPtr->Invoke("FUCK_origOpenMakeupPanel", a_params.retVal, a_params.args, a_params.argCount);
+			}
+		};
+
+		a_menuInstance.SetMember("FUCK_origOpenMakeupPanel", openMakeupPanel);
+		RE::GFxValue wrapped;
+		a_movie->CreateFunction(&wrapped, new OpenMakeupHandler());
+		a_menuInstance.SetMember("openMakeupPanel", wrapped);
+	}
+
 	// Newer RaceMenus open their own parts panel from a press on the list and from their Choose Part, both through openPartsPanel. Their
 	// part sliders come here instead, and anything the picker can't list goes on to theirs
 	RE::GFxValue openPartsPanel;
@@ -627,14 +679,13 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 		a_menuInstance.SetMember("openPartsPanel", wrapped);
 		std::scoped_lock lock(_lock);
 		_hasOwn = true;
-		return;
 	}
 
 	RE::GFxValue itemList;
 	if (!a_menuInstance.GetMember("itemList", &itemList) || !itemList.IsObject())
 		return;
 
-	// A listener of our own beside RaceMenu's, which does nothing with a press on these sliders in this version. The list calls each
+	// A listener of our own beside RaceMenu's, for the sliders it does nothing for on a press (CanChoose). The list calls each
 	// listener's function by name
 	class PressHandler : public RE::GFxFunctionHandler
 	{
@@ -656,7 +707,7 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 
 			double sliderID = -1.0;
 			auto*  movie    = RaceWidget::GetSingleton()->GetCachedMenuMovie();
-			if (IsSliderEntry(entry, &sliderID) && CanListLegacyParts(movie, entry, sliderID))
+			if (IsSliderEntry(entry, &sliderID) && RacePartPicker::GetSingleton()->CanChoose(movie, entry, sliderID))
 				RacePartPicker::GetSingleton()->AskFor(sliderID);
 		}
 	};
@@ -672,7 +723,8 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 	a_movie->CreateString(&args[2], "FUCK_onPartPress");
 	itemList.Invoke("addEventListener", nullptr, args, 3);
 
-	// Choose Part on the bottom bar, as newer RaceMenus add it, after RaceMenu's own buttons. It's rebuilt on every change of slider
+	// Choose Part or Choose Texture on the bottom bar for those, as newer RaceMenus add theirs, after RaceMenu's own buttons. It's
+	// rebuilt on every change of slider
 	class BottomBarHandler : public RE::GFxFunctionHandler
 	{
 	public:
@@ -696,11 +748,23 @@ void RacePartPicker::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_men
 	}
 }
 
+bool RacePartPicker::CanChoose(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID) const
+{
+	if (TintSliderType(a_entry))
+		return RaceSettings::GetSingleton()->widget.replaceParts;
+	{
+		std::scoped_lock lock(_lock);
+		if (_hasOwn)
+			return false;
+	}
+	return CanListLegacyParts(a_movie, a_entry, a_sliderID);
+}
+
 void RacePartPicker::AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
 {
 	RE::GFxValue entry, navPanel, control;
 	double       sliderID = -1.0;
-	if (!a_movie || !SelectedEntry(a_menuInstance, entry) || !IsSliderEntry(entry, &sliderID) || !CanListLegacyParts(a_movie, entry, sliderID))
+	if (!a_movie || !SelectedEntry(a_menuInstance, entry) || !IsSliderEntry(entry, &sliderID) || !CanChoose(a_movie, entry, sliderID))
 		return;
 	if (!a_menuInstance.GetMember("navPanel", &navPanel) || !navPanel.IsObject() || !a_menuInstance.GetMember("_activateControl", &control))
 		return;
@@ -721,7 +785,7 @@ void RacePartPicker::AddChooseButton(RE::GFxMovieView* a_movie, RE::GFxValue& a_
 
 	RE::GFxValue init, text;
 	a_movie->CreateObject(&init);
-	a_movie->CreateString(&text, "$RACE_PartsTitle"_T);
+	a_movie->CreateString(&text, TintSliderType(entry) ? "$Choose Texture" : "$RACE_PartsTitle"_T);
 	init.SetMember("text", text);
 	init.SetMember("controls", control);
 
@@ -771,6 +835,58 @@ void RacePartPicker::AddPart(Listing& a_listing, std::uint32_t a_index, const RE
 	part.picturePath = RacePartPictures::PathFor(part.plugin, part.editorID.empty() ? part.name : part.editorID);
 	if (!part.plugin.empty())
 		a_listing.plugins.insert(part.plugin);
+	a_listing.parts.push_back(std::move(part));
+}
+
+void RacePartPicker::AskForPaint(PaintSlot a_slot)
+{
+	std::scoped_lock lock(_lock);
+	if (_enabled && !_open)
+		_askForPaint = a_slot;
+}
+
+// The slot of one of RaceMenu's paints, from its entry
+std::optional<RacePartPicker::PaintSlot> RacePartPicker::GetPaintSlot(const RE::GFxValue& a_entry)
+{
+	RE::GFxValue type, index;
+	if (!a_entry.IsObject() || !a_entry.GetMember("tintType", &type) || !type.IsNumber() || !a_entry.GetMember("tintIndex", &index) || !index.IsNumber())
+		return std::nullopt;
+	return PaintSlot{ type.GetNumber(), index.GetNumber() };
+}
+
+bool RacePartPicker::FindPaint(RE::GFxValue& a_menuInstance, PaintSlot a_slot, RE::GFxValue& a_entry)
+{
+	RE::GFxValue itemList, entries;
+	if (!a_menuInstance.GetMember("itemList", &itemList) || !itemList.GetMember("entryList", &entries) || !entries.IsArray())
+		return false;
+	for (std::uint32_t i = 0; i < entries.GetArraySize(); ++i) {
+		if (!entries.GetElement(i, &a_entry))
+			continue;
+		if (const auto slot = GetPaintSlot(a_entry); slot && slot->tintType == a_slot.tintType && slot->tintIndex == a_slot.tintIndex)
+			return true;
+	}
+	return false;
+}
+
+void RacePartPicker::AddPaint(Listing& a_listing, std::uint32_t a_index, const std::string& a_name, const std::string& a_texture, double a_tintType)
+{
+	constexpr double kFirstOverlay = 256.0;  // RaceMenuDefines TINT_TYPE_BODYPAINT, with hands and feet after it
+	constexpr double kFacePaint    = 259.0;
+
+	const auto path   = RacePartPictures::TexturePath(a_texture);
+	const auto folder = path.substr(0, path.find_last_of('\\'));
+
+	Part part;
+	part.index       = a_index;
+	part.name        = a_name.empty() ? FileStem(path) : a_name;
+	part.plugin      = folder.substr(folder.find_last_of('\\') + 1);
+	part.texture     = a_texture;
+	part.search      = Lower(std::format("{}\n{}", part.name, path));
+	part.favourite   = Lower(path);
+	part.picturePath = RacePartPictures::PaintPathFor(a_tintType, a_texture);
+	part.tint        = a_tintType < kFirstOverlay;
+	part.crop        = a_tintType >= kFirstOverlay && a_tintType < kFacePaint;
+	a_listing.plugins.insert(part.plugin);
 	a_listing.parts.push_back(std::move(part));
 }
 
@@ -856,6 +972,9 @@ void RacePartPicker::FinishTags(RE::GFxMovieView* a_movie, Listing& a_listing, b
 
 void RacePartPicker::Start(Listing a_listing, const std::string& a_title, double a_at, std::optional<std::uint32_t> a_defaultAt)
 {
+	_paint.reset();
+	_tint.reset();
+	_first    = 0.0;
 	_title    = a_title;
 	_parts    = std::move(a_listing.parts);
 	_tags     = std::move(a_listing.tags);
@@ -889,6 +1008,12 @@ void RacePartPicker::Start(Listing a_listing, const std::string& a_title, double
 bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, double a_sliderID)
 {
 	RE::GFxValue itemList, entry, callback;
+	if (a_movie && FindEntry(a_menuInstance, a_sliderID, itemList, entry) && TintSliderType(entry)) {
+		if (!OpenTint(a_movie, entry, a_sliderID))
+			return false;
+		ShowRaceMenuPanels(a_movie, a_menuInstance, false);
+		return true;
+	}
 	if (!a_movie || !FindEntry(a_menuInstance, a_sliderID, itemList, entry) || HasColor(entry) || !entry.GetMember("callbackName", &callback) ||
 		!callback.IsString())
 		return false;
@@ -1015,6 +1140,125 @@ bool RacePartPicker::Open(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a_movie, RE
 	return true;
 }
 
+bool RacePartPicker::OpenPaint(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, PaintSlot a_slot)
+{
+	RE::GFxValue entry, list;
+	if (!a_movie || !FindPaint(a_menuInstance, a_slot, entry) || !entry.Invoke("GetTextureList", &list, &a_menuInstance, 1) || !list.IsArray())
+		return false;
+
+	const auto                   current    = GetText(entry, "texture");
+	const auto                   currentKey = Lower(RacePartPictures::TexturePath(current));
+	std::optional<std::uint32_t> at;
+	Listing                      listing;
+	const std::uint32_t          count = list.GetArraySize();
+	for (std::uint32_t i = 0; i < count; ++i) {
+		RE::GFxValue item;
+		if (!list.GetElement(i, &item) || !item.IsObject())
+			continue;
+		const auto texture = GetText(item, "texture");
+		if (texture.empty())
+			continue;
+		AddPaint(listing, i, PlainName(TranslateLabel(a_movie, GetText(item, "text"))), texture, a_slot.tintType);
+		if (!at && listing.parts.back().favourite == currentKey)
+			at = i;
+	}
+	if (listing.parts.empty())
+		return false;
+
+	// The one it has already, should no mod list it any more, to compare with and go back to
+	if (!at) {
+		at = count;
+		AddPaint(listing, count, GetText(entry, "text"), current, a_slot.tintType);
+	}
+
+	// By name, as RaceMenu sorts them, after the default, which is none
+	std::ranges::stable_sort(listing.parts, [](const Part& a, const Part& b) {
+		const bool defaultA = _stricmp(FileStem(a.texture).c_str(), "default") == 0;
+		const bool defaultB = _stricmp(FileStem(b.texture).c_str(), "default") == 0;
+		return defaultA != defaultB ? defaultA : _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+	});
+
+	const auto title = TranslateLabel(a_movie, "$Choose Texture");
+	{
+		std::scoped_lock lock(_lock);
+		Start(std::move(listing), title.starts_with('$') ? "" : title, *at);
+		_paint = a_slot;
+		_kind  = 0;
+	}
+	ShowRaceMenuPanels(a_movie, a_menuInstance, false);
+	return true;
+}
+
+bool RacePartPicker::OpenTint(RE::GFxMovieView* a_movie, RE::GFxValue& a_entry, double a_sliderID)
+{
+	const auto number = [&](const char* a_name) {
+		RE::GFxValue value;
+		return a_entry.GetMember(a_name, &value) && value.IsNumber() ? value.GetNumber() : 0.0;
+	};
+	const double type     = TintSliderType(a_entry).value_or(0.0);
+	const double first    = std::min(number("sliderMin"), 0.0);
+	const double last     = number("sliderMax");
+	const auto   offset   = static_cast<std::uint32_t>(-first);
+	const auto   textures = RaceColorPicker::TintTextures(type);
+
+	Listing listing;
+	if (offset) {
+		const auto none = TranslateLabel(a_movie, "$None");
+		Part       part;
+		part.name      = none.starts_with('$') ? "None" : none;
+		part.search    = Lower(part.name);
+		part.favourite = "none";
+		listing.parts.push_back(std::move(part));
+	}
+	for (std::uint32_t i = 0; i < textures.size() && i <= last; ++i) {
+		if (!textures[i].empty())
+			AddPaint(listing, i + offset, "", textures[i], type);
+	}
+	if (listing.parts.size() <= (offset ? 1u : 0u))
+		return false;
+
+	const auto title = PlainName(TranslateLabel(a_movie, GetText(a_entry, "text")));
+
+	std::scoped_lock lock(_lock);
+	Start(std::move(listing), title, number("position") - first);
+	_tint     = type;
+	_first    = first;
+	_callback = GetText(a_entry, "callbackName");
+	_sliderID = a_sliderID;
+	_kind     = 0;
+	return true;
+}
+
+void RacePartPicker::Send(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index)
+{
+	std::optional<PaintSlot> paint;
+	std::string              callback, texture;
+	double                   sliderID = 0.0, value = 0.0;
+	bool                     tint     = false;
+	{
+		std::scoped_lock lock(_lock);
+		paint    = _paint;
+		tint     = _tint.has_value();
+		value    = a_index + _first;
+		callback = _callback;
+		sliderID = _sliderID;
+		if (const auto it = std::ranges::find(_parts, a_index, &Part::index); it != _parts.end())
+			texture = it->texture;
+	}
+	if (!paint) {
+		CallGame(a_movie, callback, { value, sliderID });
+
+		// A tint's slider moves with it, as RaceMenu sends its colour by where that is
+		RE::GFxValue itemList, entry;
+		if (tint && FindEntry(a_menuInstance, sliderID, itemList, entry))
+			entry.SetMember("position", RE::GFxValue(value));
+		return;
+	}
+	RE::GFxValue args[3]{ RE::GFxValue(paint->tintType), RE::GFxValue(paint->tintIndex) };
+	a_movie->CreateString(&args[2], texture.c_str());
+	a_menuInstance.Invoke("SendPlayerTexture", nullptr, args, 3);
+}
+
 void RacePartPicker::Close()
 {
 	std::scoped_lock lock(_lock);
@@ -1027,29 +1271,71 @@ void RacePartPicker::Close()
 
 void RacePartPicker::Accept(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::uint32_t a_index)
 {
-	std::string callback;
-	double      sliderID = 0.0;
-	bool        send     = false;
+	std::optional<PaintSlot> paint;
+	std::string              texture;
+	double                   sliderID = 0.0, value = 0.0;
+	bool                     send     = false;
 	{
 		std::scoped_lock lock(_lock);
-		callback = _callback;
+		paint    = _paint;
 		sliderID = _sliderID;
 		send     = _sent != a_index;
+		value    = a_index + _first;
+		if (const auto it = std::ranges::find(_parts, a_index, &Part::index); it != _parts.end())
+			texture = it->texture;
 	}
 
 	// The slider moved to it, as RaceMenu's own panel does, and the game told if a preview hadn't already
 	RE::GFxValue itemList, entry;
-	if (FindEntry(a_menuInstance, sliderID, itemList, entry)) {
-		entry.SetMember("position", RE::GFxValue(static_cast<double>(a_index)));
+	if (paint) {
+		if (FindPaint(a_menuInstance, *paint, entry) && a_menuInstance.GetMember("itemList", &itemList)) {
+			RE::GFxValue name, path;
+			a_movie->CreateString(&name, FileStem(texture).c_str());
+			a_movie->CreateString(&path, texture.c_str());
+			entry.SetMember("text", name);
+			entry.SetMember("texture", path);
+			itemList.Invoke("requestUpdate", nullptr, nullptr, 0);
+		}
+	} else if (FindEntry(a_menuInstance, sliderID, itemList, entry)) {
+		entry.SetMember("position", RE::GFxValue(value));
 		itemList.Invoke("requestUpdate", nullptr, nullptr, 0);
 	}
 	if (send)
-		CallGame(a_movie, callback, { static_cast<double>(a_index), sliderID });
+		Send(a_movie, a_menuInstance, a_index);
 	Close();
 }
 
 void RacePartPicker::ReportPartColor(RE::RaceSexMenu* a_menu, RE::GFxValue& a_menuInstance, bool a_open)
 {
+	// A paint's own or a tint's, where RaceMenu would let its colour be chosen
+	if (a_open) {
+		std::unique_lock lock(_lock);
+		if (const auto paint = _paint) {
+			lock.unlock();
+			RE::GFxValue entry, enabled;
+			const bool   colored = FindPaint(a_menuInstance, *paint, entry) && entry.Invoke("isColorEnabled", &enabled, nullptr, 0) && enabled.IsBool() && enabled.GetBool();
+			RaceColorPicker::GetSingleton()->SetPartTint(colored ? std::optional(paint->tintType) : std::nullopt, paint->tintIndex);
+			return;
+		}
+		if (const auto tint = _tint) {
+			const double sliderID = _sliderID;
+			lock.unlock();
+			// None has no colour to give. RaceMenu lets it be chosen on the colour's own slider
+			RE::GFxValue itemList, entry, position, entries;
+			bool         colored = false;
+			if (FindEntry(a_menuInstance, sliderID, itemList, entry) && entry.GetMember("position", &position) && position.IsNumber() &&
+				position.GetNumber() >= 0.0 && itemList.GetMember("entryList", &entries) && entries.IsArray()) {
+				for (std::uint32_t i = 0; !colored && i < entries.GetArraySize(); ++i) {
+					RE::GFxValue type;
+					colored = entries.GetElement(i, &entry) && IsSliderEntry(entry) && entry.GetMember("tintType", &type) && type.IsNumber() &&
+					          type.GetNumber() == *tint && HasColor(entry);
+				}
+			}
+			RaceColorPicker::GetSingleton()->SetPartTint(colored ? tint : std::nullopt);
+			return;
+		}
+	}
+
 	// Hair's colour while hair, a beard, or brows are picked, here or in RaceMenu's own panel, as the game tints all three with it
 	std::optional<std::uint32_t> kind;
 	if (a_open) {
@@ -1075,28 +1361,38 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 	}
 
 	std::optional<double>        askFor;
+	std::optional<PaintSlot>     askForPaint, paint;
 	std::optional<std::uint32_t> preview, accept;
 	bool                         cancel = false, open = false, handBack = false;
 	{
 		std::scoped_lock lock(_lock);
-		askFor   = std::exchange(_askFor, std::nullopt);
-		accept   = std::exchange(_acceptAsk, std::nullopt);
-		open     = _open;
-		handBack = open && _hasOwn && !RaceSettings::GetSingleton()->widget.replaceParts;
-		cancel   = std::exchange(_cancelAsk, false) || handBack;
+		askFor      = std::exchange(_askFor, std::nullopt);
+		askForPaint = std::exchange(_askForPaint, std::nullopt);
+		paint       = _paint;
+		accept      = std::exchange(_acceptAsk, std::nullopt);
+		open        = _open;
+		handBack    = open && HasOther() && !RaceSettings::GetSingleton()->widget.replaceParts;
+		cancel      = std::exchange(_cancelAsk, false) || handBack;
 		if (open && _previewAsk && *_previewAsk != _sent && FUCK::GetTime() - _lastSend >= kPreviewGap)
 			preview = std::exchange(_previewAsk, std::nullopt);
 	}
 
 	// Turned on while RaceMenu's own is up, which is cancelled for ours
-	_ownOpen             = IsRaceMenuPanelOpen(a_menuInstance);
+	const bool ownPaints = IsRaceMenuPanelOpen(a_menuInstance, "makeupPanel");
+	_ownOpen             = ownPaints || IsRaceMenuPanelOpen(a_menuInstance);
 	const bool replacing = RaceSettings::GetSingleton()->widget.replaceParts;
 	if (!std::exchange(_replacing, replacing) && replacing && _ownOpen && !open) {
 		RE::GFxValue panel, entry;
 		double       sliderID = -1.0;
-		if (a_menuInstance.GetMember("partsPanel", &panel) && panel.GetMember("entry", &entry) && IsSliderEntry(entry, &sliderID) &&
-			panel.Invoke("onCancel", nullptr, nullptr, 0))
+		if (ownPaints) {
+			if (a_menuInstance.GetMember("makeupPanel", &panel) && panel.GetMember("entry", &entry)) {
+				if (const auto slot = GetPaintSlot(entry); slot && panel.Invoke("onCancel", nullptr, nullptr, 0))
+					askForPaint = slot;
+			}
+		} else if (a_menuInstance.GetMember("partsPanel", &panel) && panel.GetMember("entry", &entry) && IsSliderEntry(entry, &sliderID) &&
+			panel.Invoke("onCancel", nullptr, nullptr, 0)) {
 			askFor = sliderID;
+		}
 	}
 
 	// Release _lock before calling the movie, which can call back into the picker
@@ -1109,25 +1405,30 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 			a_menuInstance.Invoke("FUCK_origOpenPartsPanel", nullptr, &entry, 1);
 	}
 
+	if (askForPaint && !open) {
+		open = OpenPaint(a_movie, a_menuInstance, *askForPaint);
+		if (RE::GFxValue entry; !open && FindPaint(a_menuInstance, *askForPaint, entry))
+			a_menuInstance.Invoke("FUCK_origOpenMakeupPanel", nullptr, &entry, 1);
+	}
+
 	if (open && cancel) {
-		std::string   callback;
 		double        sliderID = 0.0;
 		std::uint32_t initial  = 0, sent = 0;
 		{
 			std::scoped_lock lock(_lock);
-			callback = _callback;
 			sliderID = _sliderID;
 			initial  = _initial;
 			sent     = _sent;
 		}
 		if (sent != initial)
-			CallGame(a_movie, callback, { static_cast<double>(initial), sliderID });
+			Send(a_movie, a_menuInstance, initial);
 		Close();
 		open = false;
 
 		// Turned off while open, so RaceMenu's own goes up in its place, which hides the same panels
 		RE::GFxValue itemList, entry;
-		if (handBack && FindEntry(a_menuInstance, sliderID, itemList, entry) && a_menuInstance.Invoke("FUCK_origOpenPartsPanel", nullptr, &entry, 1)) {
+		if (handBack && (paint ? FindPaint(a_menuInstance, *paint, entry) : FindEntry(a_menuInstance, sliderID, itemList, entry)) &&
+			a_menuInstance.Invoke(paint ? "FUCK_origOpenMakeupPanel" : "FUCK_origOpenPartsPanel", nullptr, &entry, 1)) {
 			std::scoped_lock lock(_lock);
 			_panelsBackAsk = false;
 		}
@@ -1135,16 +1436,12 @@ void RacePartPicker::OnAdvanceMovie(RE::RaceSexMenu* a_menu, RE::GFxMovieView* a
 		Accept(a_movie, a_menuInstance, *accept);
 		open = false;
 	} else if (open && preview) {
-		std::string callback;
-		double      sliderID = 0.0;
 		{
 			std::scoped_lock lock(_lock);
-			callback  = _callback;
-			sliderID  = _sliderID;
 			_sent     = *preview;
 			_lastSend = FUCK::GetTime();
 		}
-		CallGame(a_movie, callback, { static_cast<double>(*preview), sliderID });
+		Send(a_movie, a_menuInstance, *preview);
 	}
 
 	if (open)
@@ -1208,7 +1505,9 @@ void RacePartPicker::OnAdvanceOpenMenu(RE::GFxMovieView* a_movie, RE::GFxValue& 
 		bool    haveTags = false;
 		if (list) {
 			for (const auto& item : list->parts) {
-				if (const auto* headPart = item.formID ? RE::TESForm::LookupByID<RE::BGSHeadPart>(item.formID) : nullptr) {
+				if (!item.texture.empty()) {
+					AddPaint(listing, item.index, PlainName(TranslateLabel(a_movie, item.name)), item.texture, list->tintType);
+				} else if (const auto* headPart = item.formID ? RE::TESForm::LookupByID<RE::BGSHeadPart>(item.formID) : nullptr) {
 					AddPart(listing, item.index, *headPart);
 				} else {
 					Part part;
@@ -1290,6 +1589,9 @@ void RacePartPicker::OnRaceMenuClose()
 	_ownOpen      = false;
 	_searchActive = false;
 	_askFor.reset();
+	_askForPaint.reset();
+	_paint.reset();
+	_tint.reset();
 	_previewAsk.reset();
 	_acceptAsk.reset();
 	_cancelAsk     = false;
@@ -1310,7 +1612,7 @@ bool RacePartPicker::IsOpen() const
 bool RacePartPicker::CanSwitch() const
 {
 	std::scoped_lock lock(_lock);
-	return _hasOwn && (_open || _ownOpen);
+	return _open ? HasOther() : _ownOpen.load();
 }
 
 bool RacePartPicker::HoldsSliderPanel() const
@@ -1456,7 +1758,23 @@ void RacePartPicker::Draw()
 		const auto DrawCard = [&](Part& a_part, float a_side, bool a_chosen, bool a_start, bool a_favourite) {
 			using State = RacePartPictures::State;
 			auto state  = State::kFailed;
-			if (a_part.formID && !a_part.picturePath.empty())
+			if (!a_part.texture.empty()) {
+				// A paint's is its texture, loaded and kept by FUCK, on a skin's colour as many are black or white
+				if (a_part.picture.GetState() == FUCK::ImageState::kNone) {
+					const auto         texture = RacePartPictures::TexturePath(a_part.texture);
+					FUCK::ImageRequest request;
+					request.path      = texture.c_str();
+					request.cachePath = a_part.picturePath.c_str();
+					request.maxSize   = 256;
+					request.crop      = a_part.crop;
+					request.mask      = a_part.tint ? FUCK::ImageMask::kTint : FUCK::ImageMask::kDetect;
+					request.backdrop  = ImVec4(0.55f, 0.42f, 0.35f, 1.0f);
+					request.urgent    = true;
+					a_part.picture    = FUCK::Image::Request(request);
+				}
+				const auto loaded = a_part.picture.GetState();
+				state = loaded == FUCK::ImageState::kReady ? State::kReady : loaded == FUCK::ImageState::kLoading ? State::kWaiting : State::kFailed;
+			} else if (a_part.formID && !a_part.picturePath.empty())
 				state = RacePartPictures::GetSingleton()->Ask(a_part.formID, a_part.picturePath);
 			if (state == State::kReady && a_part.picture.GetState() == FUCK::ImageState::kNone) {
 				FUCK::ImageRequest request;
@@ -1521,12 +1839,14 @@ void RacePartPicker::Draw()
 			if (FUCK::IsItemFocused())
 				focused = part->index;
 
-			// Its name, its editor ID when that differs, and its plugin
+			// Its name, its editor ID when that differs, and its plugin, or a paint's texture
 			if (FUCK::IsItemHovered()) {
 				auto tip = part->name;
 				if (!part->editorID.empty() && part->editorID != part->name)
 					tip += "\n" + part->editorID;
-				if (!part->plugin.empty())
+				if (!part->texture.empty())
+					tip += "\n" + part->texture;
+				else if (!part->plugin.empty())
 					tip += "\n" + part->plugin;
 				if (start)
 					tip = std::format("{}{}{}", tip, tip.empty() ? "" : "\n", "$RACE_PartsStarting"_T);
@@ -1658,7 +1978,7 @@ void RacePartPicker::Draw()
 			if (_cards)
 				drawPerRow(FUCK::GetContentRegionAvail().x);
 		}
-		if ((_standingIn || _hasOwn) && onPad) {
+		if ((_standingIn || HasOther()) && onPad) {
 			auto* settings = RaceSettings::GetSingleton();
 			if (FUCK::Checkbox("$RACE_ReplaceParts"_T, _standingIn ? &settings->widget.replaceOpenParts : &settings->widget.replaceParts, false, false))
 				settings->Save();
@@ -1789,7 +2109,10 @@ void RacePartPicker::Draw()
 	} else if (remake) {
 		for (auto& part : _parts)
 			part.picture = {};
-		RacePartPictures::GetSingleton()->Clear();
+		if (std::ranges::any_of(_parts, [](const Part& a_part) { return !a_part.texture.empty(); }))
+			RacePartPictures::ClearPaints();
+		else
+			RacePartPictures::GetSingleton()->Clear();
 		_picturesAsked = false;
 	}
 
