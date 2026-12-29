@@ -606,9 +606,13 @@ void RaceCamera::Update(float a_interval)
 		ApplyFaceFraming();
 	}
 
-	// RaceMenu can choose a fresh view as the tab's switched
-	if (wasFaceFramed != _faceFramed)
-		EaseView(TAB_VIEW_SECONDS);
+	// RaceMenu can choose a fresh view as the tab's switched. Not seen from Quick Zoom or going back to it, as FUCK eases its framing over
+	if (wasFaceFramed != _faceFramed) {
+		if (_faceWasFramed)
+			_easeLeft = TAB_VIEW_SECONDS;
+		else
+			EaseView(TAB_VIEW_SECONDS);
+	}
 	_easeLeft = std::max(_easeLeft - std::min(a_interval, 0.1f), 0.0f);
 
 	FUCK::UpdateCamera(this, a_interval);
