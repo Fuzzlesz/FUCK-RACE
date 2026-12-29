@@ -824,6 +824,14 @@ void RacePartPicker::FinishTags(RE::GFxMovieView* a_movie, Listing& a_listing, b
 		}
 	}
 
+	// Unisexy's copies, which come from any plugin. After the rest, as a part with a tag already isn't looked up
+	for (auto& part : parts) {
+		if (part.editorID.ends_with(kUnisexySuffix)) {
+			part.tags.emplace_back("unisexy");
+			AddFilter(a_movie, a_listing, "Unisexy", "Unisexy");
+		}
+	}
+
 	// A tag pack can declare categories for parts absent from this race or sex's list.
 	std::set<std::string> usedTags;
 	for (const auto& part : parts) {
