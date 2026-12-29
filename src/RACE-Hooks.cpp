@@ -1,6 +1,7 @@
 #include "RACE-Anims.h"
 #include "RACE-Camera.h"
 #include "RACE-Hooks.h"
+#include "RACE-Inventory.h"
 #include "RACE-Widget.h"
 
 namespace Hooks
@@ -28,6 +29,8 @@ namespace Hooks
 	{
 		static void thunk(RE::RaceSexCamera* a_this)
 		{
+			if (RaceInventory::IsOpen())
+				return;
 			func(a_this);
 			if (!g_advancingRaceMenu)
 				RaceCamera::GetSingleton()->RestoreComposedViewAfterNativeUpdate(a_this->cameraRoot.get());
@@ -48,7 +51,7 @@ namespace Hooks
 				 ui &&
 				!ui->closingAllMenus &&
 				 ui->IsMenuOpen(RE::CursorMenu::MENU_NAME)  &&
-				 ui->IsMenuOpen(RE::JournalMenu::MENU_NAME) &&
+				(ui->IsMenuOpen(RE::JournalMenu::MENU_NAME) || RaceInventory::IsOpen()) &&
 				 ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME) &&
 				!ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) &&
 				!ui->IsMenuOpen(RE::Console::MENU_NAME)) {
@@ -61,10 +64,28 @@ namespace Hooks
 		static inline constexpr std::size_t            idx{ 0x04 };
 	};
 
+	// The mouse and sticks turn and zoom in RaceMenu through this, whichever menu's on top
+	struct RaceSexMenu_CanProcess
+	{
+		static bool thunk(RE::MenuEventHandler* a_this, RE::InputEvent* a_event)
+		{
+			return !RaceInventory::IsOpen() && func(a_this, a_event);
+		}
+
+		static inline REL::Relocation<decltype(thunk)> func;
+		static inline constexpr std::size_t            idx{ 0x01 };
+	};
+
 	struct RaceSexMenu_AdvanceMovie
 	{
 		static void thunk(RE::RaceSexMenu* a_this, float a_interval, std::uint32_t a_currentTime)
 		{
+			// Held still under the inventory, so it doesn't fight over the camera or act on keys meant for the inventory
+			if (RaceInventory::IsOpen()) {
+				RaceInventory::OnFrame();
+				return;
+			}
+
 			const bool wasAdvancing = std::exchange(g_advancingRaceMenu, true);
 			RaceCamera::GetSingleton()->Revert();
 
@@ -84,6 +105,7 @@ namespace Hooks
 	{
 		stl::write_vfunc<SetFormEditorID>(RE::TESIdleForm::VTABLE[0]);
 		stl::write_vfunc<RaceSexMenu_AdvanceMovie>(RE::VTABLE_RaceSexMenu[0]);
+		stl::write_vfunc<RaceSexMenu_CanProcess>(RE::VTABLE_RaceSexMenu[1]);
 		if (!REL::Module::IsVR())
 			stl::write_vfunc<CursorMenu_ProcessMessage>(RE::CursorMenu::VTABLE[0]);
 	}

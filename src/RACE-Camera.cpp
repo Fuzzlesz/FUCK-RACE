@@ -195,6 +195,81 @@ void RaceCamera::Revert()
 
 	BeginSessionIfNeeded();
 	RestoreNativeView();
+
+	if (_restoreKept)
+		ReturnToKeptView();
+}
+
+namespace
+{
+	// How wide the view is on screen, as FOVs compare by
+	float ViewWidth()
+	{
+		float horizontal = 0.0f, vertical = 0.0f;
+		return FUCK::GetCameraFov(horizontal, vertical) ? std::tan(RE::deg_to_rad(horizontal) * 0.5f) : 0.0f;
+	}
+}
+
+void RaceCamera::KeepNativeView()
+{
+	FUCK::CameraOffsets offsets;
+	_keptFov = FUCK::GetCameraOffsets(this, offsets) ? offsets.fov : 0.0f;
+	if (_fovEase == 0.0f)  // else opened again on the way back from the last, and what's shown isn't ours yet
+		_keptWidth = ViewWidth();
+	EaseFov(0.0f);
+
+	RestoreNativeView();
+	_restoreKept = false;
+	auto* camera = RE::PlayerCamera::GetSingleton();
+	if (auto* root = camera ? camera->cameraRoot.get() : nullptr)
+		_keptView = MenuView{ root->local.translate, root->local.rotate };
+}
+
+void RaceCamera::KeepShownView()
+{
+	auto* camera = RE::PlayerCamera::GetSingleton();
+	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
+	if (!root)
+		return;
+	_returnFrom = MenuView{ root->local.translate, root->local.rotate };
+
+	const float width = ViewWidth();
+	_returnWidth.reset();
+	if (_keptFov > 0.0f && _keptWidth > 0.0f && width > 0.0f)
+		_returnWidth = width / _keptWidth;
+}
+
+// On the game's own FOV rather than the camera's offsets, as FUCK eases to those itself, so they'd trail behind the view
+void RaceCamera::EaseFov(float a_change)
+{
+	if (auto* camera = RE::PlayerCamera::GetSingleton())
+		camera->GetRuntimeData2().worldFOV += a_change - std::exchange(_fovEase, a_change);
+}
+
+void RaceCamera::ReturnToKeptView()
+{
+	constexpr float RETURN_SECONDS = 0.8f;  // as long as FUCK takes to frame, so it goes back as it came
+
+	_restoreKept = !FUCK::IsCameraSessionActive(this);
+	if (_restoreKept)
+		return;
+	ShowKeptView();
+	_keptView.reset();
+	_tabViewFrom    = std::exchange(_returnFrom, std::nullopt);
+	_tabViewElapsed = 0.0f;
+	_tabViewSeconds = RETURN_SECONDS;
+}
+
+void RaceCamera::ShowView(const std::optional<MenuView>& a_view) const
+{
+	auto* camera = RE::PlayerCamera::GetSingleton();
+	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
+	if (!root || !a_view)
+		return;
+	root->local.translate = a_view->position;
+	root->local.rotate    = a_view->rotation;
+	RE::NiUpdateData ctx;
+	root->Update(ctx);
 }
 
 void RaceCamera::RestoreNativeView()
@@ -565,6 +640,7 @@ void RaceCamera::Update(float a_interval)
 		ApplyFaceFraming();
 	}
 
+	EaseFov(0.0f);  // off while FUCK works out its own
 	FUCK::UpdateCamera(this, a_interval);
 
 	const auto previous = std::exchange(_composedView, std::nullopt);
@@ -584,16 +660,20 @@ void RaceCamera::Update(float a_interval)
 	if (wasFaceFramed != _faceFramed && previous) {
 		_tabViewFrom    = previous;
 		_tabViewElapsed = 0.0f;
+		_tabViewSeconds = TAB_VIEW_SECONDS;
+		_returnWidth.reset();
 	}
 
 	// RaceMenu can choose a fresh native pose during a tab switch. Ease from the last
 	// displayed pose to the destination after the native camera and the framework have both run.
 	_composedView = composed;
 	if (_tabViewFrom) {
-		constexpr float TAB_VIEW_SECONDS = 0.24f;
-		const float     progress         = _tabViewElapsed / TAB_VIEW_SECONDS;
+		constexpr float MAX_STEP = 0.05f;  // so a hitch, as when a menu closes, can't skip part of the way
+
+		const float progress = _tabViewElapsed / _tabViewSeconds;
 		if (progress >= 1.0f) {
 			_tabViewFrom.reset();
+			_returnWidth.reset();
 		} else {
 			const float t         = progress * progress * (3.0f - 2.0f * progress);
 			const auto& from      = *_tabViewFrom;
@@ -602,9 +682,16 @@ void RaceCamera::Update(float a_interval)
 			root->local.rotate    = t == 0.0f ? from.rotation : BlendCameraRotation(from.rotation, composed.rotation, t);
 			_composedView         = MenuView{ root->local.translate, root->local.rotate };
 
+			// The FOV back with it. Their size on screen goes by the distance times the width, so blending the width's inverse keeps them
+			// from swelling or shrinking on the way
+			if (_returnWidth) {
+				const float width = 1.0f / std::lerp(1.0f / *_returnWidth, 1.0f, t);
+				EaseFov(RE::rad_to_deg(std::atan(std::tan(RE::deg_to_rad(_keptFov) * 0.5f) * width) * 2.0f) - _keptFov);
+			}
+
 			RE::NiUpdateData ctx;
 			root->Update(ctx);
-			_tabViewElapsed += std::clamp(a_interval, 0.0f, TAB_VIEW_SECONDS);
+			_tabViewElapsed += std::clamp(a_interval, 0.0f, MAX_STEP);
 		}
 	}
 }
@@ -815,6 +902,11 @@ void RaceCamera::EndSession()
 	_cameraRate      = DEFAULT_CAMERA_RATE;
 	_cameraCorrected = false;
 	_cameraRace      = nullptr;
+	_keptView.reset();
+	_returnFrom.reset();
+	_returnWidth.reset();
+	EaseFov(0.0f);
+	_restoreKept = false;
 	_composedView.reset();
 	_tabViewFrom.reset();
 	_tabViewUnblended.reset();

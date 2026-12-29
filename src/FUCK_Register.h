@@ -3,8 +3,8 @@
 #include "RACE-Anims.h"
 #include "RACE-Camera.h"
 #include "RACE-Compat.h"
-#include "RACE-Equip.h"
 #include "RACE-Inputs.h"
+#include "RACE-Inventory.h"
 #include "RACE-Light.h"
 #include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
@@ -44,6 +44,18 @@ public:
 			const bool escape = btn->GetDevice() == RE::INPUT_DEVICE::kKeyboard && btn->GetIDCode() == RACE::Keys::kKB_Esc;
 			const bool start = btn->GetDevice() == RE::INPUT_DEVICE::kGamepad &&
 				btn->GetIDCode() == static_cast<std::uint32_t>(RE::BSWin32GamepadDevice::Key::kStart);
+
+			// The game's own inventory key, unless it's being typed
+			if (btn->GetDevice() == RE::INPUT_DEVICE::kKeyboard && btn->IsDown() && canOpenJournal) {
+				auto* controls = RE::ControlMap::GetSingleton();
+				if (btn->GetIDCode() == controls->GetMappedKey(RE::UserEvents::GetSingleton()->quickInventory, RE::INPUT_DEVICE::kKeyboard) &&
+					controls->GetRuntimeData().textEntryCount <= 0 && !widget->IsCameraInputLocked() && !RacePartPicker::GetSingleton()->IsOpen() &&
+					RaceWidget::CanFocusSearch()) {
+					RaceInventory::Open();
+					handled = true;
+					continue;
+				}
+			}
 			if (!escape && !start)
 				continue;
 
@@ -71,13 +83,11 @@ public:
 			if (!canOpenJournal)
 				continue;
 
-			auto* equip = RaceEquipManager::GetSingleton();
 			auto* light = RaceLightManager::GetSingleton();
-			const bool hasPanels = equip->IsWindowOpen() || light->IsWindowOpen() || widget->HasOpenPanels();
+			const bool hasPanels = light->IsWindowOpen() || widget->HasOpenPanels();
 			if (!hasPanels && escape && OpenRaceMenuCompat::TakesEscape())
 				continue;
 			if (hasPanels) {
-				equip->SetWindowOpen(false);
 				light->SetWindowOpen(false);
 				widget->CloseSettings();
 			} else {
@@ -166,75 +176,6 @@ private:
 	ImVec2 _lastPos{};
 	ImVec2 _lastSize{};
 	bool _wasMouseDown = false;
-};
-
-class RaceEquipWindow : public FUCK::IWindow, public REX::Singleton<RaceEquipWindow>
-{
-public:
-	const char* Id() const override { return "RACE_Equip"; }
-	const char* Title() const override { return "$RACE_EquipTitle"_T; }
-
-	void Draw() override
-	{
-		auto manager = RaceEquipManager::GetSingleton();
-		ImVec2 spawnPos;
-		if (manager->ConsumeSpawnRequest(spawnPos)) {
-			FUCK::SetWindowPos(spawnPos, ImGuiCond_Always);
-			FUCK::SetWindowFocus();
-		}
-
-		manager->DrawWindow();
-
-		_lastPos  = FUCK::GetWindowPos();
-		_lastSize = FUCK::GetWindowSize();
-	}
-
-	bool IsOpen() const override
-	{
-		return RaceEquipManager::GetSingleton()->IsWindowOpen() && RaceWidget::GetSingleton()->IsVisible() &&
-		       !RacePresets::GetSingleton()->IsHeadImportDialogOpen();
-	}
-
-	void SetOpen(bool a_open) override
-	{
-		RaceEquipManager::GetSingleton()->SetWindowOpen(a_open);
-	}
-
-	FUCK::WindowFlags GetFlags() const override
-	{
-		FUCK::WindowFlags flags =
-			FUCK::WindowFlags::kNoDecoration        |
-			FUCK::WindowFlags::kAutoResize          |
-			FUCK::WindowFlags::kNoResize            |
-			FUCK::WindowFlags::kCustomPosition      |
-			FUCK::WindowFlags::kNoMove              |
-			FUCK::WindowFlags::kIgnoreUserScale     |
-			FUCK::WindowFlags::kCloseOnClickOutside ;
-
-		ImVec2 mouse   = FUCK::GetMousePos();
-		bool   hovered = mouse.x >= _lastPos.x && mouse.x <= _lastPos.x + _lastSize.x &&
-		               mouse.y >= _lastPos.y && mouse.y <= _lastPos.y + _lastSize.y;
-
-		bool isPopupOpen = FUCK::IsPopupOpen(nullptr, FUCK::PopupFlags::kAnyPopup);
-		bool isVisible   = RaceWidget::GetSingleton()->IsVisible();
-
-		if (!isVisible) {
-			flags = flags | FUCK::WindowFlags::kPassInputToGame;
-		} else if (!hovered && !FUCK::IsAnyItemActive() && !isPopupOpen) {
-			flags = flags | FUCK::WindowFlags::kPassInputToGame;
-		}
-
-		return flags;
-	}
-
-	ImVec2 GetDefaultSize() const override
-	{
-		return FUCK::Scale(250.0f, 350.0f);
-	}
-
-private:
-	ImVec2 _lastPos{};
-	ImVec2 _lastSize{};
 };
 
 class RaceLightWindow : public FUCK::IWindow, public REX::Singleton<RaceLightWindow>
@@ -535,13 +476,11 @@ namespace FUCK_Register
 		RaceSettings::GetSingleton()->Load();
 
 		RaceAnimManager::GetSingleton()->Initialize();
-		RaceEquipManager::GetSingleton()->Initialize();
 		RaceLightManager::GetSingleton()->Initialize();
 		RaceWidget::GetSingleton()->Initialize();
 		RacePresets::GetSingleton()->Initialize();
 
 		FUCK::RegisterWindow(RaceWidgetWindow::GetSingleton());
-		FUCK::RegisterWindow(RaceEquipWindow::GetSingleton());
 		FUCK::RegisterWindow(RaceLightWindow::GetSingleton());
 		FUCK::RegisterWindow(RacePresetsWindow::GetSingleton());
 		FUCK::RegisterWindow(RacePresetsToggleWindow::GetSingleton());

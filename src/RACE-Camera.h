@@ -32,6 +32,14 @@ public:
 	// The framing kept still through a preset's load, then moved once onto the new head, as the head's rebuilt in stages
 	void HoldFraming(bool a_held);
 
+	// RaceMenu's own view kept from before the inventory opens. It's put back once we have the camera again, eased to from what was shown
+	// as the inventory closed (KeepShownView), which HoldShownView() keeps up in the meantime
+	void KeepNativeView();
+	void ShowKeptView() const { ShowView(_keptView); }
+	void KeepShownView();
+	void HoldShownView() const { ShowView(_returnFrom); }
+	void ReturnToKeptView();
+
 private:
 	// ICameraClient
 	void OnCameraUpdate(FUCK::CameraControlState& a_state, float a_interval) override;
@@ -51,6 +59,8 @@ private:
 	void SyncCameraTab();
 	void DriveCameraTab();
 	void SetCameraTabRate(float a_rate);
+
+	static constexpr float TAB_VIEW_SECONDS = 0.24f;
 
 	float _cameraRate      = 5.0f;
 	bool  _wasRateUp       = false;
@@ -72,6 +82,16 @@ private:
 	MenuView _nativeCameraView;
 	MenuView _shownCameraView;
 	bool     _cameraCorrected = false;
+	void ShowView(const std::optional<MenuView>& a_view) const;
+	void EaseFov(float a_change);
+
+	std::optional<MenuView> _keptView;
+	std::optional<MenuView> _returnFrom;
+	std::optional<float>    _returnWidth;  // and how wide the view was then, against ours
+	float                   _keptFov     = 0.0f;
+	float                   _keptWidth   = 0.0f;  // and how wide that was on screen
+	float                   _fovEase     = 0.0f;  // what EaseFov() has on the game's FOV
+	bool                    _restoreKept = false;
 
 	// RaceSexCamera can write after the movie and the framework have settled on a view
 	std::optional<MenuView> _composedView;
@@ -79,6 +99,7 @@ private:
 	std::optional<MenuView> _tabViewUnblended;
 
 	float _tabViewElapsed = 0.0f;
+	float _tabViewSeconds = TAB_VIEW_SECONDS;
 	
 	std::optional<RE::NiPoint3>  _lateNativePosition;
 	std::optional<RE::NiMatrix3> _lateNativeRotation;

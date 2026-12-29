@@ -6,8 +6,8 @@
 #include "RACE-Camera.h"
 #include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
-#include "RACE-Equip.h"
 #include "RACE-Inputs.h"
+#include "RACE-Inventory.h"
 #include "RACE-Light.h"
 #include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
@@ -19,12 +19,6 @@
 namespace
 {
 	WidgetSettings& Prefs() { return RaceSettings::GetSingleton()->widget; }
-
-	float GamepadEquipIndent(float a_width)
-	{
-		return FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad && RaceEquipManager::GetSingleton()->HasItems() ?
-		           a_width * 0.5f : 0.0f;
-	}
 
 	// RaceMenu fades modeSelect out whenever a full-screen panel takes over (name entry, colour field, overlays)
 	bool IsModeSelectFaded(const RE::GFxValue& a_menuInstance)
@@ -69,6 +63,7 @@ void RaceWidget::Initialize()
 		auto             widget = RaceWidget::GetSingleton();
 		std::string_view name(menuName);
 
+		RaceInventory::OnMenu(name, opening);
 		if (name == RE::RaceSexMenu::MENU_NAME) {
 			widget->_isRaceMenuOpen = opening;
 			FeetOfSkyrimCompat::Hold(opening);
@@ -87,6 +82,7 @@ void RaceWidget::Initialize()
 				RacePresets::GetSingleton()->OnRaceMenuClose();
 				RacePartPicker::GetSingleton()->OnRaceMenuClose();
 				OpenRaceMenuCompat::Reset();
+				RaceInventory::OnRaceMenuClose();
 			}
 		} else if (name == RE::JournalMenu::MENU_NAME) {
 			widget->_isJournalOpen = opening;
@@ -136,7 +132,7 @@ ImVec2 RaceWidget::GetDefaultPos()
 
 float RaceWidget::GetClusterScale()
 {
-	// Cached from the widget's own window, so the Equip and Light windows can match it
+	// Cached from the widget's own window, so the Light window can match it
 	return BASE_SCALE * GetSingleton()->_windowScale;
 }
 
@@ -242,7 +238,10 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 
 						// Sync initial movement rate to FUCK framework on load
 						cameraEditor.SetMember("movementRate", RE::GFxValue(RaceCamera::GetSingleton()->GetCameraRate()));
+						RaceInventory::HookBar(a_menu->uiMovie.get(), cameraEditor);
 					}
+
+					RaceInventory::HookBar(a_menu->uiMovie.get(), menuInstance);
 
 					// Intercept ShowRaceDescription to collapse stats and extend the list
 					RE::GFxValue origShowRaceDesc;
@@ -378,7 +377,7 @@ void RaceWidget::UpdateNameEntryLock(const RE::GFxValue& a_menuInstance)
 
 bool RaceWidget::IsSystemMenuTakingInput() const
 {
-	if (_isJournalOpen)
+	if (_isJournalOpen || RaceInventory::IsOpen())
 		return true;
 
 	// The Journal can leave the stack before RaceMenu closes during a load.
@@ -418,9 +417,6 @@ bool RaceWidget::IsOpen() const
 		if (animManager->IsFrozen()) {
 			animManager->SetPlayerFrozen(false);
 		}
-
-		RaceEquipManager::GetSingleton()->RestoreEquipped();
-		RaceEquipManager::GetSingleton()->Clear();
 
 		RaceLightManager::GetSingleton()->SetWindowOpen(false);
 		RaceReferenceManager::GetSingleton()->CloseAllWindows();
@@ -557,8 +553,6 @@ void RaceWidget::Draw()
 	}
 
 	bool isGamepad = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
-	auto eqManager = RaceEquipManager::GetSingleton();
-	eqManager->Update();
 
 	auto lightManager = RaceLightManager::GetSingleton();
 	lightManager->Update();
@@ -582,16 +576,11 @@ void RaceWidget::Draw()
 		// RB held gives the pad to the colour panel, as it does the main one. Only the window, as focusing the colour field would start
 		// typing into its first channel
 		(void)UpdateGamepadFocus();
-		const float equipIndent = GamepadEquipIndent(baseWidth);
-		if (equipIndent > 0.0f)
-			FUCK::Indent(equipIndent);
 		if (openColor)
 			RaceColorPicker::GetSingleton()->DrawOpenColor(baseWidth);
 		else
 			showColor ? RaceColorPicker::GetSingleton()->Draw(baseWidth) : RaceColorPicker::GetSingleton()->DrawPartColor(baseWidth);
 		DrawCameraHelpMarkerSpace();
-		if (equipIndent > 0.0f)
-			FUCK::Unindent(equipIndent);
 	} else if (currentMode == 3) {
 		if (!isGamepad) {
 			DrawSculptPanel();
@@ -769,15 +758,15 @@ float RaceWidget::ToolsWidth() const
 {
 	const bool isGamepad      = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
 	const bool hasLightStudio = !isGamepad && RaceLightManager::GetSingleton()->HasLightStudio() && (_isFittingRoomOpen || !_isRaceMenuOpen);
-	const bool hasEquipBtn    = !isGamepad && RaceEquipManager::GetSingleton()->HasItems();
+	const bool hasInventory   = _isRaceMenuOpen && !_isFittingRoomOpen;
 	const bool hasLight       = SKEE64Compat::IsPresent() && !isGamepad && _isRaceMenuOpen && !_isFittingRoomOpen;
 	const float spacingX      = FUCK::GetStyleVarVec(ImGuiStyleVar_ItemSpacing).x;
 
 	float width = _gearW > 0.0f ? _gearW : IconButtonWidth(ICON_FA_GEAR);
 	if (hasLight || hasLightStudio)
 		width += spacingX + (_lightW > 0.0f ? _lightW : IconButtonWidth(ICON_FA_LIGHTBULB));
-	if (hasEquipBtn)
-		width += spacingX + (_equipW > 0.0f ? _equipW : FUCK::CalcTextSize("$RACE_EquipBtn"_T).x + ButtonPad(8.0f) * 2.0f);
+	if (hasInventory)
+		width += spacingX + (_inventoryW > 0.0f ? _inventoryW : IconButtonWidth(ICON_FA_SHIRT));
 	return width;
 }
 
@@ -796,11 +785,10 @@ void RaceWidget::GatherPlaybackRow(float a_comboWidth, float a_rowStartX)
 void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 {
 	bool isGamepad    = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
-	auto eqManager    = RaceEquipManager::GetSingleton();
 	auto lightManager = RaceLightManager::GetSingleton();
 
 	bool hasLightStudio = (!isGamepad && lightManager->HasLightStudio() && (_isFittingRoomOpen || !_isRaceMenuOpen));
-	bool hasEquipBtn    = (!isGamepad && eqManager->HasItems());
+	bool hasInventory   = (_isRaceMenuOpen && !_isFittingRoomOpen);
 	bool hasLight       = (SKEE64Compat::IsPresent() && !isGamepad && _isRaceMenuOpen && !_isFittingRoomOpen);
 
 	const float toolsWidth = ToolsWidth();
@@ -813,23 +801,14 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 		FUCK::SetCursorPosX(targetX);
 	}
 
-	if (hasEquipBtn) {
-		const bool equipClicked = FUCK::Button("$RACE_EquipBtn"_T);
-		_equipW                 = FUCK::GetItemRectSize().x;
-		if (equipClicked) {
-			if (FUCK::GetTime() - eqManager->GetLastCloseTime() > 0.25) {
-				eqManager->ToggleWindow();
-				if (eqManager->IsWindowOpen()) {
-					ImVec2 maxPos = FUCK::GetItemRectMax();
-					float  startX = FUCK::GetWindowPos().x + FUCK::Scale(15.0f);
-					eqManager->SetSpawnPos(ImVec2(startX, maxPos.y + FUCK::Scale(4.0f)));
-
-					_showSettings      = false;
-					_showLightSettings = false;
-					lightManager->SetWindowOpen(false);
-				}
-			}
-		}
+	if (hasInventory) {
+		FUCK::PushID("RACE_Inventory");
+		if (FUCK::Button(ICON_FA_SHIRT))
+			RaceInventory::Open();
+		_inventoryW = FUCK::GetItemRectSize().x;
+		if (FUCK::IsItemHovered(0))
+			FUCK::SetTooltip("$RACE_Inventory"_T);
+		FUCK::PopID();
 		FUCK::SameLine();
 	}
 
@@ -887,7 +866,6 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 			_settingsJustOpened = true;
 			_showLightSettings  = false;
 			lightManager->SetWindowOpen(false);
-			eqManager->SetWindowOpen(false);
 		}
 	}
 
@@ -900,7 +878,6 @@ void RaceWidget::DrawToolButtons(float a_comboWidth, float a_rowStartX)
 
 				_showSettings      = false;
 				_showLightSettings = false;
-				eqManager->SetWindowOpen(false);
 			}
 		}
 	}
@@ -1063,7 +1040,6 @@ void RaceWidget::UpdateBackButtonHold()
 
 	if (_showLightSettings) {
 		_showSettings = false;
-		RaceEquipManager::GetSingleton()->SetWindowOpen(false);
 
 		if (!IsFaceLightOn().value_or(true)) {
 			ToggleFaceLight();
@@ -1071,32 +1047,6 @@ void RaceWidget::UpdateBackButtonHold()
 	}
 
 	s_backLongPressedTriggered = true;
-}
-
-float RaceWidget::DrawGamepadEquipCombo(float a_comboWidth, bool& a_requestFocus)
-{
-	const float alignOffset = GamepadEquipIndent(a_comboWidth);
-	if (alignOffset <= 0.0f)
-		return 0.0f;
-
-	auto*       eqManager  = RaceEquipManager::GetSingleton();
-	const float equipWidth = a_comboWidth + alignOffset;
-
-	if (a_requestFocus) {
-		FUCK::SetKeyboardFocusHere(0);
-		a_requestFocus = false;
-	}
-
-	FUCK::SetNextItemWidth(equipWidth);
-	int eqIndex = 0;
-	if (FUCK::ComboWithFilter("##RACE_Equip", &eqIndex, eqManager->GetComboStrings().data(), static_cast<int>(eqManager->GetComboStrings().size()), 15)) {
-		if (eqIndex > 0)
-			eqManager->ToggleItem(eqIndex - 1);
-	}
-	FUCK::Dummy(ImVec2(0.0f, FUCK::Scale(2.0f)));
-	FUCK::Indent(alignOffset);
-
-	return alignOffset;
 }
 
 void RaceWidget::DrawInlineLightSettings(float a_comboWidth)
@@ -1134,8 +1084,6 @@ void RaceWidget::DrawMainPanel()
 
 	UpdateBackButtonHold();
 
-	float equipIndent = DrawGamepadEquipCombo(comboWidth, requestFocus);
-
 	DrawIdleSelector(comboWidth, requestFocus);
 
 	if (DrawReferenceSelector(comboWidth, &requestFocus) || DrawCameraPresets(comboWidth)) {
@@ -1163,10 +1111,6 @@ void RaceWidget::DrawMainPanel()
 	} else if (isGamepad && _showLightSettings) {
 		DrawInlineLightSettings(comboWidth);
 	}
-
-	if (equipIndent > 0.0f) {
-		FUCK::Unindent(equipIndent);
-	}
 }
 
 void RaceWidget::DrawFittingRoomPanel()
@@ -1174,8 +1118,6 @@ void RaceWidget::DrawFittingRoomPanel()
 	bool  requestFocus = UpdateGamepadFocus();
 	float clusterScale = GetClusterScale();
 	float comboWidth   = FUCK::Scale(360.0f * clusterScale);
-
-	float equipIndent = DrawGamepadEquipCombo(comboWidth, requestFocus);
 
 	// No idles while a weapon or spell is out, or on its way in or out, as changing the idle then leaves the character broken once
 	// Fitting Room closes. Its weapons can be shown drawn
@@ -1205,10 +1147,6 @@ void RaceWidget::DrawFittingRoomPanel()
 
 	if (_showSettings) {
 		DrawSettingsPanel(false);
-	}
-
-	if (equipIndent > 0.0f) {
-		FUCK::Unindent(equipIndent);
 	}
 }
 

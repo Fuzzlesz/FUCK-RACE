@@ -3,6 +3,7 @@
 #include "RACE-Camera.h"
 #include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
+#include "RACE-Inventory.h"
 #include "RACE-Presets.h"
 #include "RACE-Widget.h"
 
@@ -523,6 +524,26 @@ namespace OpenRaceMenuCompat
 		replace("handleKey", new CameraKeyHandler());
 		replace("reset", new CameraResetHandler());
 		replace("zoom", new NothingHandler());
+
+		// The inventory's button on its Sliders and Camera tabs
+		class BottomHandler : public RE::GFxFunctionHandler
+		{
+		public:
+			void Call(Params& a_params) override
+			{
+				if (!a_params.thisPtr)
+					return;
+				a_params.thisPtr->Invoke("FUCK_origBottomHints", a_params.retVal, a_params.args, a_params.argCount);
+
+				RE::GFxValue ui, bottom, panel, platform, mode;
+				if (!a_params.thisPtr->GetMember("ui", &ui) || !ui.GetMember("bottom", &bottom) || !bottom.GetMember("buttonPanel", &panel) || !panel.IsObject())
+					return;
+				const bool isKeyboard = a_params.thisPtr->GetMember("platform", &platform) && platform.IsNumber() && platform.GetNumber() == 0.0;
+				const bool isTab      = a_params.thisPtr->GetMember("mode", &mode) && mode.IsNumber() && (mode.GetNumber() == 0.0 || mode.GetNumber() == 2.0);
+				RaceInventory::AddToBar(a_params.movie, *a_params.thisPtr, panel, isKeyboard && isTab && !HasOpenDialog(*a_params.thisPtr));
+			}
+		};
+		Wrap(a_movie, a_menu, "bottomHints", "FUCK_origBottomHints", new BottomHandler());
 
 		// Its bottom bar without the light too. The control is what tells it apart, as the text is translated by now
 		if (a_menu.GetMember("addHint", &original) && original.IsObject()) {

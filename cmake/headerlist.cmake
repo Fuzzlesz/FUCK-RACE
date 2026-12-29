@@ -11,10 +11,10 @@ set(headers ${headers}
 	src/RACE-Camera.h
 	src/RACE-ColorPicker.h
 	src/RACE-Compat.h
-	src/RACE-Equip.h
 	src/RACE-Hooks.h
 	src/RACE-IniList.h
 	src/RACE-Inputs.h
+	src/RACE-Inventory.h
 	src/RACE-Light.h
 	src/RACE-OpenRaceMenu.h
 	src/RACE-PartPicker.h

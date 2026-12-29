@@ -95,7 +95,6 @@ private:
 	// Shared panel pieces
 	bool  UpdateGamepadFocus();
 	void  UpdateBackButtonHold();
-	float DrawGamepadEquipCombo(float a_comboWidth, bool& a_requestFocus);
 	void  DrawInlineLightSettings(float a_comboWidth);
 	bool  DrawCameraSettings();
 	bool  DrawGeneralSettings();
@@ -134,7 +133,7 @@ private:
 	float _playbackW = 0.0f;
 	float _gearW     = 0.0f;
 	float _lightW    = 0.0f;
-	float _equipW    = 0.0f;
+	float _inventoryW = 0.0f;
 
 	std::atomic<int> _currentMode{ -1 };  // sampled after RaceMenu advances
 	int _lastMode = -1;

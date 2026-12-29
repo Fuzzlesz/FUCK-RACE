@@ -3,8 +3,8 @@ set(sources ${sources}
 	src/RACE-Anims.cpp
 	src/RACE-Camera.cpp
 	src/RACE-ColorPicker.cpp
-	src/RACE-Equip.cpp
 	src/RACE-Hooks.cpp
+	src/RACE-Inventory.cpp
 	src/RACE-Light.cpp
 	src/RACE-OpenRaceMenu.cpp
 	src/RACE-PartPicker.cpp
