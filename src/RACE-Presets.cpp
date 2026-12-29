@@ -1548,44 +1548,59 @@ namespace
 		return true;
 	}
 
-	// The replacement menu's sculpting is let go of before a preset loads, so its meshes are made for the import alone. A head that doesn't match
-	// on its own is matched by hand on its Sculpt tab, as is one picked from its file list, with no path
+	bool HasOpenDialog(RE::GFxValue& a_menu)
+	{
+		RE::GFxValue modal;
+		return a_menu.GetMember("modal", &modal) && modal.IsObject();
+	}
+
+	// The replacement menu keeps its sculpting going from its Sculpt tab to this one. Without it the meshes are made for the import alone,
+	// and let go of after
+	bool IsSculpting(RE::GFxValue& a_menu)
+	{
+		RE::GFxValue sculpt, session;
+		return a_menu.GetMember("sculpt", &sculpt) && sculpt.IsObject() && sculpt.GetMember("session", &session) && session.IsBool() && session.GetBool();
+	}
+
+	// A head that doesn't match on its own is matched by hand in the replacement menu's own dialog, as is one picked from its file list, with
+	// no path. True once it's imported or its dialog's open
 	bool ImportOpenHead(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const std::string& a_path)
 	{
-		std::string file;
-		if (!a_path.empty()) {
-			RE::GFxValue charGen, size, destination, source, path;
-			if (!GetCharGen(a_movie, charGen))
-				return false;
-			file = a_path.substr(sizeof("Data\\") - 1);
-			std::ranges::replace(file, '\\', '/');
-			a_movie->CreateString(&path, file.c_str());
-
-			const bool matched = charGen.Invoke("CreateMorphEditor", &size, nullptr, 0) && size.IsObject() &&
-			                     charGen.Invoke("GetMeshes", &destination, nullptr, 0) && destination.IsArray() &&
-			                     charGen.Invoke("ImportHead", &source, &path, 1) && source.IsArray() &&
-			                     ImportMatchedHead(a_movie, destination, source);
-			if (!matched)
-				charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
-			charGen.Invoke("ReleaseMorphEditor", nullptr, nullptr, 0);
-			if (matched)
-				return true;
-		}
-
-		RE::GFxValue mode(static_cast<double>(kSculptMode));
-		a_menu.Invoke("setMode", nullptr, &mode, 1);
-		if (!a_menu.GetMember("mode", &mode) || !mode.IsNumber() || mode.GetNumber() != kSculptMode)
+		RE::GFxValue charGen, sculpt, size, width, destination;
+		if (!GetCharGen(a_movie, charGen) || !a_menu.GetMember("sculpt", &sculpt) || !sculpt.IsObject())
 			return false;
-		if (file.empty())
-			return OpenRaceMenuCompat::CallPart(a_menu, "sculpt", "importHead");
 
-		RE::GFxValue pick, path, name;
-		a_movie->CreateObject(&pick);
-		a_movie->CreateString(&path, file.c_str());
-		a_movie->CreateString(&name, fs::path(file).filename().string().c_str());
-		pick.SetMember("path", path);
-		pick.SetMember("name", name);
-		return OpenRaceMenuCompat::CallPart(a_menu, "sculpt", "readHead", &pick, 1);
+		const bool sculpting = IsSculpting(a_menu);
+		const auto finish    = [&](bool a_result) {
+			if (!sculpting)
+				charGen.Invoke("ReleaseMorphEditor", nullptr, nullptr, 0);
+			return a_result;
+		};
+		if (!sculpting && (!charGen.Invoke("CreateMorphEditor", &size, nullptr, 0) || !size.IsObject() ||
+							  !size.GetMember("width", &width) || !width.IsNumber() || width.GetNumber() <= 0.0))
+			return finish(false);
+		if (!charGen.Invoke("GetMeshes", &destination, nullptr, 0) || !destination.IsArray() || destination.GetArraySize() == 0)
+			return finish(false);
+		sculpt.SetMember("meshes", destination);
+
+		if (a_path.empty()) {
+			sculpt.Invoke("importHead", nullptr, nullptr, 0);
+		} else {
+			auto file = a_path.substr(sizeof("Data\\") - 1);
+			std::ranges::replace(file, '\\', '/');
+			RE::GFxValue source, pick, path, name;
+			a_movie->CreateString(&path, file.c_str());
+			if (charGen.Invoke("ImportHead", &source, &path, 1) && source.IsArray() && ImportMatchedHead(a_movie, destination, source))
+				return finish(true);
+			charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
+
+			a_movie->CreateObject(&pick);
+			a_movie->CreateString(&name, fs::path(file).filename().string().c_str());
+			pick.SetMember("path", path);
+			pick.SetMember("name", name);
+			sculpt.Invoke("readHead", nullptr, &pick, 1);
+		}
+		return HasOpenDialog(a_menu) || finish(false);
 	}
 }
 
@@ -1602,6 +1617,9 @@ void RacePresets::FinishHeadImport(bool a_keepEditor)
 		} else {
 			_headImportEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
 		}
+	} else if (RE::GFxValue menu, charGen; _headImportMovie && OpenRaceMenuCompat::GetMenu(_headImportMovie.get(), menu) && !IsSculpting(menu) &&
+			   GetCharGen(_headImportMovie.get(), charGen)) {
+		charGen.Invoke("ReleaseMorphEditor", nullptr, nullptr, 0);
 	}
 	_headImportEditor     = RE::GFxValue();
 	_headImportMovie      = nullptr;
@@ -1652,14 +1670,17 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 {
 	// RaceMenu clears the active dialog before it fades out. Its file chooser opens the matcher at
 	// the end of that fade, so wait for the dialog clip to go away before unloading the meshes.
-	const auto dialogPresent = [a_movie] {
+	const bool openRaceMenu  = OpenRaceMenuCompat::IsActive();
+	const auto dialogPresent = [&] {
+		if (openRaceMenu)
+			return HasOpenDialog(a_menuInstance);
 		RE::GFxValue dialog;
 		return a_movie->GetVariable(&dialog, "_root.dialog") && dialog.IsDisplayObject();
 	};
 
 	if (IsHeadImportDialogOpen()) {
 		if (dialogPresent())
-			return true;
+			return !openRaceMenu;  // its bottom bar's put back for the dialog
 		FinishHeadImport(a_mode == kSculptMode);
 	}
 	if ((!_headImport && _pairedHeadAfterLoad.empty()) || dialogPresent())
@@ -1692,10 +1713,14 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 	if (a_mode != 1)
 		return false;
 
-	if (OpenRaceMenuCompat::IsActive()) {
+	if (openRaceMenu) {
 		if (!ImportOpenHead(a_movie, a_menuInstance, path)) {
 			logger::warn("Presets: could not open the head import");
 			Note("$RACE_PresetImportHeadFailed"_T, true);
+		} else if (dialogPresent()) {
+			_headImportMovie      = RE::GPtr<RE::GFxMovieView>(a_movie);
+			_searchActive         = false;
+			_headImportDialogOpen = true;
 		}
 		return false;
 	}
