@@ -89,7 +89,6 @@ public:
 
 private:
 	void SaveSettings();
-	bool GetFaceLightOwner(RE::GFxValue& a_out) const;
 	void ApplyMirrorLock();
 	void UpdateNameEntryLock(const RE::GFxValue& a_menuInstance);
 

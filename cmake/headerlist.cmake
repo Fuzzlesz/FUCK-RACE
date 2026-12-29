@@ -16,6 +16,7 @@ set(headers ${headers}
 	src/RACE-IniList.h
 	src/RACE-Inputs.h
 	src/RACE-Light.h
+	src/RACE-OpenRaceMenu.h
 	src/RACE-PartPicker.h
 	src/RACE-Presets.h
 	src/RACE-Reference.h

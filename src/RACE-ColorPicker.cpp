@@ -1,6 +1,6 @@
 #include "RACE-ColorPicker.h"
-#include "RACE-Compat.h"
 #include "RACE-Inputs.h"
+#include "RACE-OpenRaceMenu.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
 
@@ -427,70 +427,10 @@ void RaceColorPicker::DrawPartColor(float a_width)
 	}
 }
 
-void RaceColorPicker::InstallOpenHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu)
+void RaceColorPicker::KeepRecent(double a_color)
 {
-	RE::GFxValue colors;
-	if (!a_menu.GetMember("colors", &colors) || !colors.IsObject() || colors.HasMember("FUCK_orig_onColorApply"))
-		return;
-
-	_standingIn = false;
-
-	// While ours stands in, only accept and cancel get through, as its other keys would move sliders that can't be seen
-	class InputHandler : public WrappedHandler
-	{
-	public:
-		using WrappedHandler::WrappedHandler;
-
-		void Call(Params& a_params) override
-		{
-			auto* picker = RaceColorPicker::GetSingleton();
-			if (!picker->IsStandingIn()) {
-				CallOriginal(a_params);
-				return;
-			}
-			if (a_params.retVal)
-				*a_params.retVal = RE::GFxValue(true);
-			if (a_params.argCount < 1 || FUCK::IsAnyItemActive())
-				return;
-
-			const auto text = [&](const char* a_name, RE::GFxValue& a_value) -> std::string_view {
-				return a_params.args[0].GetMember(a_name, &a_value) && a_value.IsString() ? a_value.GetString() : "";
-			};
-			RE::GFxValue value, nav, control;
-			if (text("value", value) != "keyDown")
-				return;
-
-			constexpr double KEY_TAB = 9.0, KEY_ENTER = 13.0, KEY_ESC = 27.0;
-
-			const double           code    = a_params.argCount > 1 && a_params.args[1].IsNumber() ? a_params.args[1].GetNumber() : 0.0;
-			const std::string_view navName = text("navEquivalent", nav);
-			if (code == KEY_TAB || code == KEY_ESC || navName == "tab" || navName == "escape" || navName == "gamepad_B" || navName == "escape-gamepad_B")
-				picker->_openAsk = OpenAsk::kCancel;
-			else if (code == KEY_ENTER || navName == "enter" || navName == "gamepad_A" || navName == "enter-gamepad_A" ||
-			         text("ormControl", control) == "Activate")
-				picker->_openAsk = OpenAsk::kAccept;
-		}
-	};
-
-	// Accepted colours for the recent row, whichever picker they came from
-	class ApplyHandler : public WrappedHandler
-	{
-	public:
-		using WrappedHandler::WrappedHandler;
-
-		void Call(Params& a_params) override
-		{
-			if (a_params.argCount > 0 && a_params.args[0].IsNumber()) {
-				auto*            picker = RaceColorPicker::GetSingleton();
-				std::scoped_lock lock(picker->_pendingLock);
-				picker->_acceptedArgb = ToArgb(a_params.args[0].GetNumber());
-			}
-			CallOriginal(a_params);
-		}
-	};
-
-	WrapMember<InputHandler>(a_movie, colors, "handleInput");
-	WrapMember<ApplyHandler>(a_movie, colors, "onColorApply");
+	std::scoped_lock lock(_pendingLock);
+	_acceptedArgb = ToArgb(a_color);
 }
 
 void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
@@ -507,26 +447,18 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 	const bool open  = OpenRaceMenuCompat::IsColorOpen();
 	const bool stand = open && RaceSettings::GetSingleton()->widget.replaceOpenColors;
 
-	if (open) {
-		RE::GFxValue ui, host;
-		if (a_menu.GetMember("ui", &ui) && ui.GetMember("colorPickerHost", &host) && host.IsDisplayObject())
-			host.SetMember("_visible", RE::GFxValue(!stand));
-	}
+	if (open)
+		OpenRaceMenuCompat::ShowColorPicker(a_menu, !stand);
 
-	// Its picker is a movie of its own, loaded each time
-	RE::GFxValue colors, view, ready;
+	RE::GFxValue picker;
 	const bool   wasStandingIn = _standingIn;
-	_standingIn = stand && a_menu.GetMember("colors", &colors) && colors.IsObject() &&
-	              colors.Invoke("pickerView", &view, nullptr, 0) && view.IsObject() &&
-	              view.GetMember("ready", &ready) && ready.IsBool() && ready.GetBool();
+	_standingIn                = stand && OpenRaceMenuCompat::GetColorPicker(a_menu, picker);
 	if (!_standingIn) {
 		_openQueued.reset();
 		return;
 	}
 
-	RE::GFxValue tint, type;
-	_openNoAlpha = colors.GetMember("pickerTint", &tint) && tint.IsObject() && tint.GetMember("type", &type) && type.IsNumber() &&
-	               type.GetNumber() == TINT_TYPE_HAIR;
+	_openNoAlpha = OpenRaceMenuCompat::GetColorTint(a_menu) == TINT_TYPE_HAIR;
 
 	// Paced, as its own timer for a preview that comes too soon stalls while our picker's in use
 	if (argb) {
@@ -535,33 +467,24 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 	}
 	const double now = FUCK::GetTime();
 	if (_openQueued && (ask == OpenAsk::kAccept || now - _openLastSend >= APPLY_INTERVAL)) {
-		RE::GFxValue args[2] = { ToNumber(*_openQueued), RE::GFxValue(false) };
-		view.Invoke("setColor", nullptr, args, 2);
-		// It works these out from the colour, so ours go in after, for its changed() to draw
-		if (_openQueuedHueSat) {
-			view.SetMember("hue", RE::GFxValue(_openQueuedHueSat->hue * 360.0));
-			view.SetMember("sat", RE::GFxValue(static_cast<double>(_openQueuedHueSat->sat)));
-		}
-		view.Invoke("changed", nullptr, nullptr, 0);
+		OpenRaceMenuCompat::SetColor(picker, ToNumber(*_openQueued), _openQueuedHueSat);
 		_openLastSend = now;
 		_openQueued.reset();
 	}
 
-	RE::GFxValue color;
 	if (_openQueued)
 		_openArgb = *_openQueued;
-	else if (view.GetMember("color", &color) && color.IsNumber())
-		_openArgb = ToArgb(color.GetNumber());
+	else if (const auto color = OpenRaceMenuCompat::GetColor(picker))
+		_openArgb = ToArgb(*color);
 
 	if (!wasStandingIn) {
-		RE::GFxValue hue, sat;
-		if (view.GetMember("hue", &hue) && hue.IsNumber() && view.GetMember("sat", &sat) && sat.IsNumber())
-			_openHueSat = HueSat{ static_cast<float>(hue.GetNumber() / 360.0), static_cast<float>(sat.GetNumber()) };
+		if (const auto own = OpenRaceMenuCompat::GetHueSat(picker))
+			_openHueSat = *own;
 		_openFresh = true;
 	}
 
 	if (ask != OpenAsk::kNone) {
-		view.Invoke(ask == OpenAsk::kAccept ? "apply" : "cancel", nullptr, nullptr, 0);
+		OpenRaceMenuCompat::CloseColorPicker(picker, ask == OpenAsk::kAccept);
 		_standingIn = false;
 	}
 }

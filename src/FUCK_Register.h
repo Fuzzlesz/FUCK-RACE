@@ -6,6 +6,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
 #include "RACE-Presets.h"
 #include "RACE-Reference.h"

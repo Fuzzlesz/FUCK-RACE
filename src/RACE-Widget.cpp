@@ -9,6 +9,7 @@
 #include "RACE-Equip.h"
 #include "RACE-Inputs.h"
 #include "RACE-Light.h"
+#include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
 #include "RACE-Presets.h"
 #include "RACE-Reference.h"
@@ -56,177 +57,6 @@ namespace
 		       visible.IsBool() && visible.GetBool();
 	}
 
-	// What's done to RaceMenu's own menu in OnAdvanceMovie, as far as it applies to this one
-	void InstallOpenRaceMenuHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu)
-	{
-		RE::GFxValue camera, original;
-		if (a_menu.HasMember("FUCK_HooksApplied") || !a_menu.GetMember("camera", &camera) || !camera.IsObject())
-			return;
-
-		class ZoomHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params&) override { RaceCamera::GetSingleton()->ToggleQuickZoom(); }
-		};
-		RE::GFxValue zoom;
-		a_movie->CreateFunction(&zoom, new ZoomHandler());
-		camera.SetMember("toggleZoom", zoom);
-
-		// Ctrl is FUCK's camera modifier, and Sneak by default, which is the light's key here
-		if (camera.GetMember("toggleLight", &original) && original.IsObject()) {
-			class LightHandler : public RE::GFxFunctionHandler
-			{
-			public:
-				void Call(Params& a_params) override
-				{
-					if (FUCK::GetInputDevice() != FUCK::InputDevice::kGamepad && FUCK::IsModifierPressed(FUCK::Modifier::kCtrl))
-						return;
-					if (a_params.thisPtr)
-						a_params.thisPtr->Invoke("FUCK_origToggleLight", a_params.retVal, a_params.args, a_params.argCount);
-				}
-			};
-			camera.SetMember("FUCK_origToggleLight", original);
-			RE::GFxValue light;
-			a_movie->CreateFunction(&light, new LightHandler());
-			camera.SetMember("toggleLight", light);
-		}
-
-		// Its camera tab goes to our controls, as RaceMenu's does, without its list of offsets or its own moves
-		class CameraRenderHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				RE::GFxValue menu, ui, settings;
-				if (a_params.thisPtr && a_params.thisPtr->GetMember("menu", &menu) && menu.GetMember("ui", &ui) && ui.GetMember("settings", &settings))
-					settings.SetMember("_visible", RE::GFxValue(false));
-			}
-		};
-		class CameraKeyHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				constexpr std::array KEYS{ "up"sv, "down"sv, "left"sv, "right"sv, "enter"sv, "tab"sv, "gamepad_A"sv, "gamepad_B"sv };
-
-				RE::GFxValue nav;
-				const bool   isNav = a_params.argCount > 0 && a_params.args[0].GetMember("navEquivalent", &nav) && nav.IsString() &&
-				                   std::ranges::contains(KEYS, std::string_view(nav.GetString()));
-				const std::string_view control = a_params.argCount > 1 && a_params.args[1].IsString() ? a_params.args[1].GetString() : "";
-				if (a_params.retVal)
-					*a_params.retVal = RE::GFxValue(isNav || control == "Activate" || control == "Sprint");
-			}
-		};
-		class CameraResetHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params&) override { RaceCamera::GetSingleton()->ResetOffsets(); }
-		};
-		class NothingHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params&) override {}
-		};
-		const auto replace = [&](const char* a_method, RE::GFxFunctionHandler* a_handler) {
-			RE::GFxValue function;
-			a_movie->CreateFunction(&function, a_handler);
-			camera.SetMember(a_method, function);
-		};
-		replace("render", new CameraRenderHandler());
-		replace("handleKey", new CameraKeyHandler());
-		replace("reset", new CameraResetHandler());
-		replace("zoom", new NothingHandler());
-
-		// Its bottom bar without the light too. The control is what tells it apart, as the text is translated by now
-		if (a_menu.GetMember("addHint", &original) && original.IsObject()) {
-			class HintHandler : public RE::GFxFunctionHandler
-			{
-			public:
-				void Call(Params& a_params) override
-				{
-					RE::GFxValue controls, name;
-					const bool   isLight = a_params.argCount > 1 && a_params.args && a_params.args[1].IsObject() &&
-					                     a_params.args[1].GetMember("controls", &controls) && controls.IsObject() &&
-					                     controls.GetMember("name", &name) && name.IsString() && std::string_view(name.GetString()) == "Sneak";
-					const bool   isPad = FUCK::GetInputDevice() == FUCK::InputDevice::kGamepad;
-					if (isLight && !isPad)
-						return;
-
-					// The camera tab's buttons as they are for our controls there, where B no longer goes back
-					RE::GFxValue mode, keyCode;
-					if (isPad && a_params.thisPtr && a_params.thisPtr->GetMember("mode", &mode) && mode.IsNumber() && mode.GetNumber() == 2.0 &&
-						controls.IsObject()) {
-						constexpr double PAD_L3 = 272.0, PAD_LB = 274.0, PAD_B = 277.0;
-
-						const std::string_view control = name.IsString() ? name.GetString() : "";
-						if (control == "Cancel")
-							return;
-						const bool isSecondary = controls.GetMember("keyCode", &keyCode) && keyCode.IsNumber() && keyCode.GetNumber() == PAD_L3;
-						if (isSecondary || control == "Wait") {
-							RE::GFxValue shown;
-							a_params.movie->CreateObject(&shown);
-							shown.SetMember("keyCode", RE::GFxValue(isSecondary ? PAD_LB : PAD_B));
-							a_params.args[1].SetMember("controls", shown);
-						}
-					}
-					if (a_params.thisPtr)
-						a_params.thisPtr->Invoke("FUCK_origAddHint", a_params.retVal, a_params.args, a_params.argCount);
-				}
-			};
-			a_menu.SetMember("FUCK_origAddHint", original);
-			RE::GFxValue hint;
-			a_movie->CreateFunction(&hint, new HintHandler());
-			a_menu.SetMember("addHint", hint);
-			a_menu.Invoke("bottomHints", nullptr, nullptr, 0);
-		}
-
-		// Its race list without the description and skills, and as long as its other lists
-		class RaceRowsHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				constexpr double MAX_ROWS = 20.0;
-
-				if (!a_params.thisPtr)
-					return;
-				if (a_params.retVal && a_params.argCount > 0 && a_params.args[0].IsNumber() && RaceWidget::GetSingleton()->IsRaceStatsHidden() &&
-					OpenRaceMenuCompat::IsRaceList(*a_params.thisPtr))
-					*a_params.retVal = RE::GFxValue(std::clamp(a_params.args[0].GetNumber(), 1.0, MAX_ROWS));
-				else
-					a_params.thisPtr->Invoke("FUCK_origRaceRowCount", a_params.retVal, a_params.args, a_params.argCount);
-			}
-		};
-		class RaceDescriptionHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				if (!a_params.thisPtr)
-					return;
-				if (a_params.argCount > 1 && RaceWidget::GetSingleton()->IsRaceStatsHidden() && OpenRaceMenuCompat::IsRaceList(*a_params.thisPtr)) {
-					RE::GFxValue args[2];  // no race, which hides them
-					args[0].SetUndefined();
-					args[1] = a_params.args[1];
-					a_params.thisPtr->Invoke("FUCK_origRenderRaceDescription", a_params.retVal, args, 2);
-				} else {
-					a_params.thisPtr->Invoke("FUCK_origRenderRaceDescription", a_params.retVal, a_params.args, a_params.argCount);
-				}
-			}
-		};
-		const auto wrap = [&](const char* a_method, const char* a_kept, RE::GFxFunctionHandler* a_handler) {
-			RE::GFxValue function, kept;
-			a_movie->CreateFunction(&function, a_handler);
-			if (a_menu.GetMember(a_method, &kept) && kept.IsObject() && a_menu.SetMember(a_kept, kept))
-				a_menu.SetMember(a_method, function);
-		};
-		wrap("raceRowCount", "FUCK_origRaceRowCount", new RaceRowsHandler());
-		wrap("renderRaceDescription", "FUCK_origRenderRaceDescription", new RaceDescriptionHandler());
-		if (RaceWidget::GetSingleton()->IsRaceStatsHidden())
-			a_menu.Invoke("refresh", nullptr, nullptr, 0);
-
-		a_menu.SetMember("FUCK_HooksApplied", RE::GFxValue(true));
-	}
 }
 
 void RaceWidget::Initialize()
@@ -361,11 +191,11 @@ void RaceWidget::OnAdvanceMovie(RE::RaceSexMenu* a_menu)
 
 			if (isOpenRaceMenu) {
 				if (mode >= 0) {
-					InstallOpenRaceMenuHooks(a_menu->uiMovie.get(), openRaceMenu);
+					OpenRaceMenuCompat::InstallHooks(a_menu->uiMovie.get(), openRaceMenu);
 					if (SKEE64Compat::IsPresent()) {
 						RacePresets::GetSingleton()->InstallHooks(a_menu->uiMovie.get(), openRaceMenu);
 						RacePresets::GetSingleton()->OnAdvanceMovie(a_menu->uiMovie.get(), openRaceMenu, currentMode);
-						RaceColorPicker::GetSingleton()->InstallOpenHooks(a_menu->uiMovie.get(), openRaceMenu);
+						OpenRaceMenuCompat::InstallColorHooks(a_menu->uiMovie.get(), openRaceMenu);
 						RaceColorPicker::GetSingleton()->OnAdvanceOpenMenu(openRaceMenu);
 					}
 				}
@@ -1387,26 +1217,26 @@ bool RaceWidget::IsRaceStatsHidden() const
 	return Prefs().hideRaceStats;
 }
 
-bool RaceWidget::GetFaceLightOwner(RE::GFxValue& a_out) const
-{
-	if (OpenRaceMenuCompat::IsActive())
-		return OpenRaceMenuCompat::GetCamera(_cachedRaceMenuMovie, a_out);
-	return _cachedRaceMenuMovie && GetMenuInstance(_cachedRaceMenuMovie, a_out);
-}
-
 std::optional<bool> RaceWidget::IsFaceLightOn() const
 {
-	RE::GFxValue owner, isOn;
-	if (!GetFaceLightOwner(owner) || !owner.GetMember(OpenRaceMenuCompat::IsActive() ? "light" : "bShowLight", &isOn) || !isOn.IsBool())
+	if (OpenRaceMenuCompat::IsActive())
+		return OpenRaceMenuCompat::IsLightOn(_cachedRaceMenuMovie);
+
+	RE::GFxValue menuInstance, isOn;
+	if (!GetMenuInstance(_cachedRaceMenuMovie, menuInstance) || !menuInstance.GetMember("bShowLight", &isOn) || !isOn.IsBool())
 		return std::nullopt;
 	return isOn.GetBool();
 }
 
 void RaceWidget::ToggleFaceLight()
 {
-	RE::GFxValue owner;
-	if (GetFaceLightOwner(owner))
-		owner.Invoke(OpenRaceMenuCompat::IsActive() ? "toggleLight" : "onLightClicked", nullptr, nullptr, 0);
+	if (OpenRaceMenuCompat::IsActive()) {
+		OpenRaceMenuCompat::ToggleLight(_cachedRaceMenuMovie);
+		return;
+	}
+	RE::GFxValue menuInstance;
+	if (GetMenuInstance(_cachedRaceMenuMovie, menuInstance))
+		menuInstance.Invoke("onLightClicked", nullptr, nullptr, 0);
 }
 
 void RaceWidget::ToggleRaceStats()
@@ -1416,8 +1246,7 @@ void RaceWidget::ToggleRaceStats()
 
 	RE::GFxValue menuInstance;
 	if (OpenRaceMenuCompat::IsActive()) {
-		if (OpenRaceMenuCompat::GetMenu(_cachedRaceMenuMovie, menuInstance))
-			menuInstance.Invoke("refresh", nullptr, nullptr, 0);
+		OpenRaceMenuCompat::Refresh(_cachedRaceMenuMovie);
 		return;
 	}
 	if (GetMenuInstance(_cachedRaceMenuMovie, menuInstance)) {

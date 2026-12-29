@@ -17,6 +17,85 @@ namespace SKEE64Compat
 
 	inline bool IsPresent() { return g_present; }
 
+	inline bool GetCharGen(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
+	{
+		return a_movie && a_movie->GetVariable(&a_out, "_global.skse.plugins.CharGen") && a_out.IsObject();
+	}
+
+	// Call CharGen as RaceMenu's panel does. After a successful Invoke, true or a nonzero number means CharGen reported a failure
+	inline bool CallCharGen(RE::GFxMovieView* a_movie, const char* a_fn, const std::string& a_path, RE::GFxValue* a_out)
+	{
+		RE::GFxValue charGen;
+		if (!GetCharGen(a_movie, charGen))
+			return false;
+
+		RE::GFxValue args[3];
+		a_movie->CreateString(&args[0], a_path.c_str());
+		int count = 2;
+		if (a_out) {
+			args[1] = *a_out;
+			args[2] = RE::GFxValue(true);
+			count   = 3;
+		} else {
+			args[1] = RE::GFxValue(true);
+		}
+
+		RE::GFxValue result;
+		if (!charGen.Invoke(a_fn, &result, args, count))
+			return false;
+		return !(result.IsBool() && result.GetBool()) && !(result.IsNumber() && result.GetNumber() != 0.0);
+	}
+
+	// The native importer expects a source geometry index for each destination mesh, in editor order.
+	// Auto-apply only when every morphable mesh has exactly one name and vertex-count match.
+	inline bool ImportMatchedHead(RE::GFxMovieView* a_movie, RE::GFxValue& a_destination, RE::GFxValue& a_source)
+	{
+		RE::GFxValue charGen;
+		if (!GetCharGen(a_movie, charGen))
+			return false;
+
+		RE::GFxValue matches;
+		a_movie->CreateArray(&matches);
+		std::set<double> used;
+		for (std::uint32_t i = 0; i < a_destination.GetArraySize(); ++i) {
+			RE::GFxValue mesh, index, name, vertices, morphable;
+			if (!a_destination.GetElement(i, &mesh) || !mesh.IsObject() ||
+				!mesh.GetMember("meshIndex", &index) || !index.IsNumber() || index.GetNumber() != i ||
+				!mesh.GetMember("morphable", &morphable) || !morphable.IsBool())
+				return false;
+			if (!morphable.GetBool()) {
+				matches.PushBack(RE::GFxValue(-1.0));
+				continue;
+			}
+			if (!mesh.GetMember("name", &name) || !name.IsString() || !*name.GetString() ||
+				!mesh.GetMember("vertices", &vertices) || !vertices.IsNumber() || vertices.GetNumber() <= 0.0)
+				return false;
+
+			std::optional<double> match;
+			for (std::uint32_t j = 0; j < a_source.GetArraySize(); ++j) {
+				RE::GFxValue part, partName, count, geometry;
+				if (!a_source.GetElement(j, &part) || !part.IsObject() ||
+					!part.GetMember("name", &partName) || !partName.IsString() ||
+					_stricmp(name.GetString(), partName.GetString()) != 0 ||
+					!part.GetMember("vertices", &count) || !count.IsNumber() || count.GetNumber() != vertices.GetNumber() ||
+					!part.GetMember("gIndex", &geometry) || !geometry.IsNumber())
+					continue;
+				const double value = geometry.GetNumber();
+				if (match || !std::isfinite(value) || value < 0.0 || std::trunc(value) != value)
+					return false;
+				match = value;
+			}
+			if (!match || !used.insert(*match).second)
+				return false;
+			matches.PushBack(RE::GFxValue(*match));
+		}
+		if (used.empty() || !charGen.Invoke("LoadImportedHead", nullptr, &matches, 1))
+			return false;
+
+		charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
+		return true;
+	}
+
 	// Prefix of SKEE's v3 NiTransform interface, through the one method we call. Keep the virtual slots in the order declared in
 	// RaceMenu's IPluginInterface.h
 	namespace detail
@@ -170,146 +249,6 @@ namespace ShowRaceMenuNGCompat
 	}
 
 	inline bool IsEnabled() { return g_enabled; }
-}
-
-// A replacement for RaceMenu's menu, which keeps its plugin and script. Found by what's in the movie, and read as the menu advances
-namespace OpenRaceMenuCompat
-{
-	inline std::atomic<bool> g_active{ false };
-	inline std::atomic<bool> g_panelOpen{ false };
-	inline std::atomic<bool> g_partsOpen{ false };
-	inline std::atomic<bool> g_colorOpen{ false };
-	inline std::atomic<bool> g_onPresets{ false };
-	inline bool              g_keepTab = false;  // while its own load puts the sliders back, which also goes to them
-	inline std::atomic<bool> g_takesEscape{ false };
-
-	inline bool IsActive() { return g_active; }
-
-	// Its own presets tab, or anything it opens over its menu, e.g. its color picker
-	inline bool IsPanelOpen() { return g_panelOpen; }
-	inline bool IsPartsPanelOpen() { return g_partsOpen; }
-	inline bool IsColorOpen() { return g_colorOpen; }
-
-	// Its presets tab with nothing open over it, whichever browser is up
-	inline bool IsOnPresetsTab() { return g_onPresets; }
-
-	// Esc goes back a step there, so it's only the Journal's from the sliders
-	inline bool TakesEscape() { return g_takesEscape; }
-
-	inline bool GetMenu(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
-	{
-		return a_movie && a_movie->GetVariable(&a_out, "_root.OpenRaceMenu") && a_out.IsObject();
-	}
-
-	inline bool GetCamera(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
-	{
-		RE::GFxValue menu;
-		return GetMenu(a_movie, menu) && menu.GetMember("camera", &a_out) && a_out.IsObject();
-	}
-
-	inline void Reset()
-	{
-		g_active      = false;
-		g_panelOpen   = false;
-		g_partsOpen   = false;
-		g_colorOpen   = false;
-		g_onPresets   = false;
-		g_takesEscape = false;
-	}
-
-	// Its bridge to the game and to scripts
-	inline bool CallBridge(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const char* a_method, const char* a_name, std::initializer_list<double> a_params = {})
-	{
-		RE::GFxValue bridge, args[2];
-		if (!a_menu.GetMember("bridge", &bridge) || !bridge.IsObject())
-			return false;
-		a_movie->CreateString(&args[0], a_name);
-		a_movie->CreateArray(&args[1]);
-		for (const double param : a_params)
-			args[1].PushBack(RE::GFxValue(param));
-		return bridge.Invoke(a_method, nullptr, args, 2);
-	}
-
-	inline bool SendEvent(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const char* a_name, const char* a_text = "", double a_value = 0.0)
-	{
-		RE::GFxValue bridge, args[3];
-		if (!a_menu.GetMember("bridge", &bridge) || !bridge.IsObject())
-			return false;
-		a_movie->CreateString(&args[0], a_name);
-		a_movie->CreateString(&args[1], a_text);
-		args[2] = RE::GFxValue(a_value);
-		return bridge.Invoke("event", nullptr, args, 3);
-	}
-
-	// Whether its list is of races, with the description and skills under it
-	inline bool IsRaceList(RE::GFxValue& a_menu)
-	{
-		RE::GFxValue model, category;
-		return a_menu.GetMember("model", &model) && model.IsObject() && model.GetMember("category", &category) && category.IsString() &&
-		       std::string_view(category.GetString()) == "race";
-	}
-
-	// Calls a method of one of its parts, e.g. its colors
-	inline bool CallPart(RE::GFxValue& a_menu, const char* a_part, const char* a_method, const RE::GFxValue* a_args = nullptr, std::uint32_t a_count = 0)
-	{
-		RE::GFxValue part;
-		return a_menu.GetMember(a_part, &part) && part.IsObject() && part.Invoke(a_method, nullptr, a_args, a_count);
-	}
-
-	inline void SetStatus(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const std::string& a_text)
-	{
-		RE::GFxValue text;
-		a_movie->CreateString(&text, a_text.c_str());
-		a_menu.Invoke("status", nullptr, &text, 1);
-	}
-
-	// Its own browser part way through a race or sex switch, or a load
-	inline bool IsLoadingPreset(RE::GFxValue& a_menu)
-	{
-		RE::GFxValue presets, sync, application, pending;
-		return a_menu.GetMember("presets", &presets) && presets.IsObject() &&
-		       ((presets.GetMember("sync", &sync) && sync.IsObject()) ||
-				   (presets.GetMember("application", &application) && application.IsObject() &&
-					   application.GetMember("pending", &pending) && pending.IsObject()));
-	}
-
-	// The tab it's on, numbered as RaceMenu's are, or -1 until it's set up. a_ownPresets when our presets browser stands in for its own
-	inline int Update(RE::GFxValue& a_menu, bool a_ownPresets)
-	{
-		g_active = true;
-
-		RE::GFxValue ready, mode;
-		if (!a_menu.GetMember("ready", &ready) || !ready.IsBool() || !ready.GetBool() ||
-			!a_menu.GetMember("mode", &mode) || !mode.IsNumber())
-			return -1;
-		const int tab = static_cast<int>(mode.GetNumber());
-
-		RE::GFxValue modal, kind;
-		const bool   hasModal = a_menu.GetMember("modal", &modal) && modal.IsObject();
-		const std::string_view opened = hasModal && modal.GetMember("kind", &kind) && kind.IsString() ? kind.GetString() : "";
-		g_partsOpen = opened == "details";
-		g_colorOpen = opened == "color";
-		g_onPresets = tab == 1 && !hasModal;
-		g_panelOpen = hasModal || (tab == 1 && !a_ownPresets);
-
-		// A colour's own page, a level below the list
-		RE::GFxValue list, depth, active;
-		const bool   inSubPage = a_menu.GetMember("leftList", &list) && list.IsObject() &&
-		                       list.GetMember("depth", &depth) && depth.IsNumber() && depth.GetNumber() > 0.0 &&
-		                       list.Invoke("active", &active, nullptr, 0) && active.IsBool() && active.GetBool();
-		g_takesEscape = g_panelOpen || (tab != 0 && !(tab == 1 && a_ownPresets)) || inSubPage;
-		return tab;
-	}
-
-	inline bool IsMouseOverUI(RE::GFxMovieView* a_movie)
-	{
-		RE::GFxValue menu, root, args[2], blocked;
-		if (!GetMenu(a_movie, menu) || !a_movie->GetVariable(&root, "_root"))
-			return false;
-		root.GetMember("_xmouse", &args[0]);
-		root.GetMember("_ymouse", &args[1]);
-		return menu.Invoke("blocksCharacterLook", &blocked, args, 2) && blocked.IsBool() && blocked.GetBool();
-	}
 }
 
 namespace FittingRoomCompat

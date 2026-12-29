@@ -2,6 +2,7 @@
 #include "RACE-ColorPicker.h"
 #include "RACE-Compat.h"
 #include "RACE-Inputs.h"
+#include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
 #include "RACE-Widget.h"
 
@@ -63,15 +64,9 @@ namespace
 		auto         movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
 		RE::GFxValue itemList, root, bounds, xMax;
 
-		const auto getList = [&] {
-			if (!OpenRaceMenuCompat::IsActive())
-				return GetMenuMember("itemList", itemList);
-			RE::GFxValue settings;
-			return GetMenuMember("settings", settings) && settings.IsObject() && settings.GetMember("background", &itemList);
-		};
-
 		// The slider list itself, as racePanel's bounds also include the hidden category tabs and come out far too wide
-		if (movie && getList() && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
+		const bool hasList = OpenRaceMenuCompat::IsActive() ? OpenRaceMenuCompat::GetListPanel(movie, itemList) : GetMenuMember("itemList", itemList);
+		if (movie && hasList && itemList.IsDisplayObject() && movie->GetVariable(&root, "_root")) {
 			itemList.Invoke("getBounds", &bounds, &root, 1);
 			if (bounds.IsObject() && bounds.GetMember("xMax", &xMax) && xMax.IsNumber()) {
 				const float edge = FUCK::TranslateScaleformToScreen(static_cast<float>(xMax.GetNumber()), 0.0f).x;
@@ -657,12 +652,7 @@ void RaceCamera::SyncQuickZoomButton()
 	RE::GFxValue menuInstance, bPlayerZoom;
 	if (OpenRaceMenuCompat::IsActive()) {
 		// Only shown on its camera tab, as Body or Face
-		RE::GFxValue camera;
-		if (OpenRaceMenuCompat::GetCamera(movie, camera)) {
-			camera.SetMember("zoomed", RE::GFxValue(!framed));
-			if (widget->IsOnCameraTab())
-				camera.Invoke("render", nullptr, nullptr, 0);
-		}
+		OpenRaceMenuCompat::SetZoomed(movie, !framed, widget->IsOnCameraTab());
 		return;
 	}
 	if (movie && widget->GetMenuInstance(movie, menuInstance) && menuInstance.GetMember("bPlayerZoom", &bPlayerZoom) && bPlayerZoom.GetBool() != framed) {
@@ -705,15 +695,9 @@ void RaceCamera::SyncCameraTab()
 	// Mirror our modifier state onto the Camera Editor's bottom bar toggle
 	// (LB on gamepad, Alt on keyboard), so its prompts match what the keys do
 	const bool   desiredSecondary = isGamepad ? lbDown : altDown;
-	auto*        movie            = RaceWidget::GetSingleton()->GetCachedMenuMovie();
-	RE::GFxValue cameraEditor, openRaceMenu;
+	RE::GFxValue cameraEditor;
 	if (OpenRaceMenuCompat::IsActive()) {
-		RE::GFxValue secondary;
-		if (OpenRaceMenuCompat::GetMenu(movie, openRaceMenu) && OpenRaceMenuCompat::GetCamera(movie, cameraEditor) &&
-			cameraEditor.GetMember("secondary", &secondary) && (secondary.IsBool() && secondary.GetBool()) != desiredSecondary) {
-			cameraEditor.SetMember("secondary", RE::GFxValue(desiredSecondary));
-			openRaceMenu.Invoke("bottomHints", nullptr, nullptr, 0);
-		}
+		OpenRaceMenuCompat::SetSecondary(RaceWidget::GetSingleton()->GetCachedMenuMovie(), desiredSecondary);
 	} else if (GetCameraEditor(cameraEditor)) {
 		RE::GFxValue secVal;
 		cameraEditor.GetMember("_secondary", &secVal);
@@ -790,10 +774,9 @@ void RaceCamera::SetCameraTabRate(float a_rate)
 	_cameraRate = a_rate;
 
 	// The rate's in RaceMenu's bottom bar, and the replacement menu only has its status line for it
-	auto*        movie = RaceWidget::GetSingleton()->GetCachedMenuMovie();
-	RE::GFxValue cameraEditor, openRaceMenu;
-	if (OpenRaceMenuCompat::GetMenu(movie, openRaceMenu)) {
-		OpenRaceMenuCompat::SetStatus(movie, openRaceMenu, std::format("Rate {:.0f}", _cameraRate));
+	RE::GFxValue cameraEditor;
+	if (OpenRaceMenuCompat::IsActive()) {
+		OpenRaceMenuCompat::SetStatus(RaceWidget::GetSingleton()->GetCachedMenuMovie(), std::format("Rate {:.0f}", _cameraRate));
 	} else if (GetCameraEditor(cameraEditor)) {
 		cameraEditor.SetMember("movementRate", RE::GFxValue(_cameraRate));
 		cameraEditor.Invoke("updateBottomBar", nullptr, nullptr, 0);

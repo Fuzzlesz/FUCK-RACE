@@ -7,6 +7,7 @@
 #include "RACE-Compat.h"
 #include "RACE-IniList.h"
 #include "RACE-Inputs.h"
+#include "RACE-OpenRaceMenu.h"
 #include "RACE-PartPicker.h"
 #include "RACE-Settings.h"
 #include "RACE-Widget.h"
@@ -226,11 +227,9 @@ namespace
 	{
 		if (ShowRaceMenuNGCompat::IsEnabled())
 			return true;
-		RE::GFxValue model, limited;
-		const bool   haveLimited = OpenRaceMenuCompat::IsActive() ?
-		                               a_menuInstance.GetMember("model", &model) && model.IsObject() && model.GetMember("limited", &limited) :
-		                               a_menuInstance.GetMember("bLimitedMenu", &limited);
-		if (haveLimited && limited.IsBool() && limited.GetBool())
+		RE::GFxValue limited;
+		if (OpenRaceMenuCompat::IsActive() ? OpenRaceMenuCompat::IsLimited(a_menuInstance) :
+		                                     a_menuInstance.GetMember("bLimitedMenu", &limited) && limited.IsBool() && limited.GetBool())
 			return false;
 		constexpr std::uint8_t kChargenNoSaving = 1 << 0;  // ByCharGenFlag::kDisableSaving
 		auto*                  player           = RE::PlayerCharacter::GetSingleton();
@@ -375,37 +374,9 @@ namespace
 		RE::GFxValue icon, visible, changing;
 		const bool shown = a_menuInstance.GetMember("loadingIcon", &icon) && (icon.IsObject() || icon.IsDisplayObject()) &&
 		                   icon.GetMember("_visible", &visible) && visible.IsBool() && visible.GetBool();
-		const bool changingRace = a_menuInstance.GetMember(OpenRaceMenuCompat::IsActive() ? "pendingRace" : "bRaceChanging", &changing) && changing.IsBool() && changing.GetBool();
+		const bool changingRace = OpenRaceMenuCompat::IsActive() ? OpenRaceMenuCompat::IsChangingRace(a_menuInstance) :
+		                                                           a_menuInstance.GetMember("bRaceChanging", &changing) && changing.IsBool() && changing.GetBool();
 		return !shown && !changingRace;
-	}
-
-	bool GetCharGen(RE::GFxMovieView* a_movie, RE::GFxValue& a_out)
-	{
-		return a_movie && a_movie->GetVariable(&a_out, "_global.skse.plugins.CharGen") && a_out.IsObject();
-	}
-
-	// Call CharGen as RaceMenu's panel does. After a successful Invoke, true or a nonzero number means CharGen reported a failure
-	bool CallCharGen(RE::GFxMovieView* a_movie, const char* a_fn, const std::string& a_path, RE::GFxValue* a_out)
-	{
-		RE::GFxValue charGen;
-		if (!GetCharGen(a_movie, charGen))
-			return false;
-
-		RE::GFxValue args[3];
-		a_movie->CreateString(&args[0], a_path.c_str());
-		int count = 2;
-		if (a_out) {
-			args[1] = *a_out;
-			args[2] = RE::GFxValue(true);
-			count   = 3;
-		} else {
-			args[1] = RE::GFxValue(true);
-		}
-
-		RE::GFxValue result;
-		if (!charGen.Invoke(a_fn, &result, args, count))
-			return false;
-		return !(result.IsBool() && result.GetBool()) && !(result.IsNumber() && result.GetNumber() != 0.0);
 	}
 
 	int ArraySize(const RE::GFxValue& a_object, const char* a_member)
@@ -901,47 +872,6 @@ namespace
 		return out;
 	}
 
-	bool ChangeOpenRace(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const std::vector<RE::TESRace*>& a_ranked)
-	{
-		RE::GFxValue model, races;
-		if (!a_menu.GetMember("model", &model) || !model.IsObject() || !model.GetMember("races", &races) || !races.IsArray())
-			return false;
-
-		for (const auto* race : a_ranked) {
-			for (std::uint32_t i = 0; i < races.GetArraySize(); ++i) {
-				RE::GFxValue entry, form, index;
-				if (!races.GetElement(i, &entry) || !entry.GetMember("formId", &form) || !form.IsNumber() ||
-					static_cast<RE::FormID>(form.GetNumber()) != race->formID || !entry.GetMember("index", &index) || !index.IsNumber())
-					continue;
-
-				OpenRaceMenuCompat::CallPart(a_menu, "colors", "clearTextureColors");
-				if (!OpenRaceMenuCompat::CallBridge(a_movie, a_menu, "game", "ChangeRace", { index.GetNumber(), -1.0 }))
-					return false;
-				a_menu.SetMember("pendingRace", RE::GFxValue(true));
-				for (std::uint32_t j = 0; j < races.GetArraySize(); ++j) {
-					RE::GFxValue other;
-					if (races.GetElement(j, &other))
-						other.SetMember("active", RE::GFxValue(j == i));
-				}
-				return true;
-			}
-		}
-		return false;
-	}
-
-	bool ChangeOpenSex(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, int a_sex)
-	{
-		RE::GFxValue presets, application, slider, callback, id;
-		if (!a_menu.GetMember("presets", &presets) || !presets.IsObject() ||
-			!presets.GetMember("application", &application) || !application.IsObject() ||
-			!application.Invoke("sexSlider", &slider, nullptr, 0) || !slider.IsObject() ||
-			!slider.GetMember("callback", &callback) || !callback.IsString() || !slider.GetMember("id", &id) || !id.IsNumber())
-			return false;
-
-		return OpenRaceMenuCompat::CallBridge(a_movie, a_menu, "game", callback.GetString(), { static_cast<double>(a_sex), id.GetNumber() }) &&
-		       OpenRaceMenuCompat::SendEvent(a_movie, a_menu, "RSM_SliderChange", callback.GetString(), a_sex);
-	}
-
 	// The preset's race as RaceMenu lists it, preferring the player's own, then one as vampiric as the player is
 	bool ChangeRace(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, const std::vector<RE::TESRace*>& a_races)
 	{
@@ -952,7 +882,7 @@ namespace
 
 		const auto ranked = RankRaces(a_races);
 		if (OpenRaceMenuCompat::IsActive())
-			return ChangeOpenRace(a_movie, a_menuInstance, ranked);
+			return OpenRaceMenuCompat::ChangeRace(a_movie, a_menuInstance, ranked);
 
 		RE::GFxValue itemList, entries;
 		if (!a_menuInstance.GetMember("itemList", &itemList) || !itemList.GetMember("entryList", &entries) || !entries.IsArray())
@@ -991,7 +921,7 @@ namespace
 	bool ChangeSex(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, int a_sex)
 	{
 		if (OpenRaceMenuCompat::IsActive())
-			return ChangeOpenSex(a_movie, a_menuInstance, a_sex);
+			return OpenRaceMenuCompat::ChangeSex(a_movie, a_menuInstance, a_sex);
 
 		RE::GFxValue itemList, entries;
 		if (!a_menuInstance.GetMember("itemList", &itemList) || !itemList.GetMember("entryList", &entries) || !entries.IsArray())
@@ -1419,55 +1349,7 @@ std::size_t RacePresets::CountMissingPortraits() const
 void RacePresets::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance)
 {
 	if (OpenRaceMenuCompat::IsActive()) {
-		RE::GFxValue browser, open;
-		if (!a_menuInstance.GetMember("presetBrowser", &browser) || !browser.IsObject() || browser.HasMember("FUCK_origOpen") ||
-			!browser.GetMember("open", &open) || !open.IsObject())
-			return;
-
-		// Its browser never loads while ours stands in, as it goes on building previews in the background
-		class OpenHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				if (a_params.thisPtr && !RacePresets::GetSingleton()->ReplacesPanel())
-					a_params.thisPtr->Invoke("FUCK_origOpen", a_params.retVal, a_params.args, a_params.argCount);
-			}
-		};
-
-		// Its own loads stay on the tab after
-		class ReloadHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				if (!a_params.thisPtr)
-					return;
-				OpenRaceMenuCompat::g_keepTab = true;
-				a_params.thisPtr->Invoke("FUCK_origReloadSliders", a_params.retVal, a_params.args, a_params.argCount);
-				OpenRaceMenuCompat::g_keepTab = false;
-			}
-		};
-		class ModeHandler : public RE::GFxFunctionHandler
-		{
-		public:
-			void Call(Params& a_params) override
-			{
-				if (a_params.thisPtr && !OpenRaceMenuCompat::g_keepTab)
-					a_params.thisPtr->Invoke("FUCK_origSetMode", a_params.retVal, a_params.args, a_params.argCount);
-			}
-		};
-
-		const auto wrap = [&](RE::GFxValue& a_object, const char* a_method, const char* a_kept, RE::GFxFunctionHandler* a_handler) {
-			RE::GFxValue handler, original;
-			a_movie->CreateFunction(&handler, a_handler);
-			if (a_object.GetMember(a_method, &original) && original.IsObject() && a_object.SetMember(a_kept, original))
-				a_object.SetMember(a_method, handler);
-		};
-		wrap(browser, "open", "FUCK_origOpen", new OpenHandler());
-		wrap(a_menuInstance, "setMode", "FUCK_origSetMode", new ModeHandler());
-		if (RE::GFxValue presets; a_menuInstance.GetMember("presets", &presets) && presets.IsObject())
-			wrap(presets, "reloadSliders", "FUCK_origReloadSliders", new ReloadHandler());
+		OpenRaceMenuCompat::InstallPresetHooks(a_movie, a_menuInstance);
 		return;
 	}
 
@@ -1496,114 +1378,6 @@ void RacePresets::InstallHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuIn
 	presetEditor.SetMember("ShowAll", handler);
 }
 
-namespace
-{
-	// The native importer expects a source geometry index for each destination mesh, in editor order.
-	// Auto-apply only when every morphable mesh has exactly one name and vertex-count match.
-	bool ImportMatchedHead(RE::GFxMovieView* a_movie, RE::GFxValue& a_destination, RE::GFxValue& a_source)
-	{
-		RE::GFxValue charGen;
-		if (!GetCharGen(a_movie, charGen))
-			return false;
-
-		RE::GFxValue matches;
-		a_movie->CreateArray(&matches);
-		std::set<double> used;
-		for (std::uint32_t i = 0; i < a_destination.GetArraySize(); ++i) {
-			RE::GFxValue mesh, index, name, vertices, morphable;
-			if (!a_destination.GetElement(i, &mesh) || !mesh.IsObject() ||
-				!mesh.GetMember("meshIndex", &index) || !index.IsNumber() || index.GetNumber() != i ||
-				!mesh.GetMember("morphable", &morphable) || !morphable.IsBool())
-				return false;
-			if (!morphable.GetBool()) {
-				matches.PushBack(RE::GFxValue(-1.0));
-				continue;
-			}
-			if (!mesh.GetMember("name", &name) || !name.IsString() || !*name.GetString() ||
-				!mesh.GetMember("vertices", &vertices) || !vertices.IsNumber() || vertices.GetNumber() <= 0.0)
-				return false;
-
-			std::optional<double> match;
-			for (std::uint32_t j = 0; j < a_source.GetArraySize(); ++j) {
-				RE::GFxValue part, partName, count, geometry;
-				if (!a_source.GetElement(j, &part) || !part.IsObject() ||
-					!part.GetMember("name", &partName) || !partName.IsString() ||
-					_stricmp(name.GetString(), partName.GetString()) != 0 ||
-					!part.GetMember("vertices", &count) || !count.IsNumber() || count.GetNumber() != vertices.GetNumber() ||
-					!part.GetMember("gIndex", &geometry) || !geometry.IsNumber())
-					continue;
-				const double value = geometry.GetNumber();
-				if (match || !std::isfinite(value) || value < 0.0 || std::trunc(value) != value)
-					return false;
-				match = value;
-			}
-			if (!match || !used.insert(*match).second)
-				return false;
-			matches.PushBack(RE::GFxValue(*match));
-		}
-		if (used.empty() || !charGen.Invoke("LoadImportedHead", nullptr, &matches, 1))
-			return false;
-
-		charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
-		return true;
-	}
-
-	bool HasOpenDialog(RE::GFxValue& a_menu)
-	{
-		RE::GFxValue modal;
-		return a_menu.GetMember("modal", &modal) && modal.IsObject();
-	}
-
-	// The replacement menu keeps its sculpting going from its Sculpt tab to this one. Without it the meshes are made for the import alone,
-	// and let go of after
-	bool IsSculpting(RE::GFxValue& a_menu)
-	{
-		RE::GFxValue sculpt, session;
-		return a_menu.GetMember("sculpt", &sculpt) && sculpt.IsObject() && sculpt.GetMember("session", &session) && session.IsBool() && session.GetBool();
-	}
-
-	// A head that doesn't match on its own is matched by hand in the replacement menu's own dialog, as is one picked from its file list, with
-	// no path. True once it's imported or its dialog's open
-	bool ImportOpenHead(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu, const std::string& a_path)
-	{
-		RE::GFxValue charGen, sculpt, size, width, destination;
-		if (!GetCharGen(a_movie, charGen) || !a_menu.GetMember("sculpt", &sculpt) || !sculpt.IsObject())
-			return false;
-
-		const bool sculpting = IsSculpting(a_menu);
-		const auto finish    = [&](bool a_result) {
-			if (!sculpting)
-				charGen.Invoke("ReleaseMorphEditor", nullptr, nullptr, 0);
-			return a_result;
-		};
-		if (!sculpting && (!charGen.Invoke("CreateMorphEditor", &size, nullptr, 0) || !size.IsObject() ||
-							  !size.GetMember("width", &width) || !width.IsNumber() || width.GetNumber() <= 0.0))
-			return finish(false);
-		if (!charGen.Invoke("GetMeshes", &destination, nullptr, 0) || !destination.IsArray() || destination.GetArraySize() == 0)
-			return finish(false);
-		sculpt.SetMember("meshes", destination);
-
-		if (a_path.empty()) {
-			sculpt.Invoke("importHead", nullptr, nullptr, 0);
-		} else {
-			auto file = a_path.substr(sizeof("Data\\") - 1);
-			std::ranges::replace(file, '\\', '/');
-			RE::GFxValue source, pick, path, name;
-			a_movie->CreateString(&path, file.c_str());
-			if (charGen.Invoke("ImportHead", &source, &path, 1) && source.IsArray() && ImportMatchedHead(a_movie, destination, source))
-				return finish(true);
-			charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
-
-			a_movie->CreateObject(&pick);
-			a_movie->CreateString(&name, fs::path(file).filename().string().c_str());
-			pick.SetMember("path", path);
-			pick.SetMember("name", name);
-			sculpt.Invoke("readHead", nullptr, &pick, 1);
-		}
-		return HasOpenDialog(a_menu) || finish(false);
-	}
-}
-
 void RacePresets::FinishHeadImport(bool a_keepEditor)
 {
 	if (_headImportEditor.IsObject()) {
@@ -1612,14 +1386,13 @@ void RacePresets::FinishHeadImport(bool a_keepEditor)
 		_headImportEditor.SetMember("_importData", empty);
 		if (a_keepEditor) {
 			RE::GFxValue charGen;
-			if (GetCharGen(_headImportMovie.get(), charGen))
+			if (SKEE64Compat::GetCharGen(_headImportMovie.get(), charGen))
 				charGen.Invoke("ReleaseImportedHead", nullptr, nullptr, 0);
 		} else {
 			_headImportEditor.Invoke("unloadAssets", nullptr, nullptr, 0);
 		}
-	} else if (RE::GFxValue menu, charGen; _headImportMovie && OpenRaceMenuCompat::GetMenu(_headImportMovie.get(), menu) && !IsSculpting(menu) &&
-			   GetCharGen(_headImportMovie.get(), charGen)) {
-		charGen.Invoke("ReleaseMorphEditor", nullptr, nullptr, 0);
+	} else if (_headImportMovie) {
+		OpenRaceMenuCompat::ReleaseHeadImport(_headImportMovie.get());
 	}
 	_headImportEditor     = RE::GFxValue();
 	_headImportMovie      = nullptr;
@@ -1673,7 +1446,7 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 	const bool openRaceMenu  = OpenRaceMenuCompat::IsActive();
 	const auto dialogPresent = [&] {
 		if (openRaceMenu)
-			return HasOpenDialog(a_menuInstance);
+			return OpenRaceMenuCompat::HasOpenDialog(a_menuInstance);
 		RE::GFxValue dialog;
 		return a_movie->GetVariable(&dialog, "_root.dialog") && dialog.IsDisplayObject();
 	};
@@ -1714,7 +1487,7 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 		return false;
 
 	if (openRaceMenu) {
-		if (!ImportOpenHead(a_movie, a_menuInstance, path)) {
+		if (!OpenRaceMenuCompat::ImportHead(a_movie, a_menuInstance, path)) {
 			logger::warn("Presets: could not open the head import");
 			Note("$RACE_PresetImportHeadFailed"_T, true);
 		} else if (dialogPresent()) {
@@ -1753,7 +1526,7 @@ bool RacePresets::AdvanceHeadImport(RE::GFxMovieView* a_movie, RE::GFxValue& a_m
 				event.SetMember("input", filename);
 				if (editor.Invoke("onImportFile", nullptr, &event, 1) &&
 					editor.GetMember("_importData", &meshes) && meshes.IsArray() && meshes.GetArraySize() > 0) {
-					if (ImportMatchedHead(a_movie, destination, meshes)) {
+					if (SKEE64Compat::ImportMatchedHead(a_movie, destination, meshes)) {
 						FinishHeadImport();
 						return false;
 					}
@@ -1801,7 +1574,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 		RE::GFxValue presetEditor;
 		if (openRaceMenu) {
 			if (a_mode == 1)
-				OpenRaceMenuCompat::CallPart(a_menuInstance, "presetBrowser", replace ? "close" : "open");
+				OpenRaceMenuCompat::ShowPresetBrowser(a_menuInstance, !replace);
 		} else if (a_mode == 1 && a_menuInstance.GetMember("presetEditor", &presetEditor)) {
 			ShowPresetEditor(a_movie, presetEditor, !replace);
 		}
@@ -1821,9 +1594,8 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	if (tabStep != 0) {
 		RE::GFxValue modeSelect;
 		if (openRaceMenu) {
-			RE::GFxValue step(static_cast<double>(tabStep)), mode;
-			if (a_menuInstance.Invoke("switchMode", nullptr, &step, 1) && a_menuInstance.GetMember("mode", &mode) && mode.IsNumber())
-				_lastMode = static_cast<int>(mode.GetNumber());
+			if (const int mode = OpenRaceMenuCompat::StepTab(a_menuInstance, tabStep); mode >= 0)
+				_lastMode = mode;
 		} else if (a_menuInstance.GetMember("modeSelect", &modeSelect) && modeSelect.IsObject()) {
 			modeSelect.Invoke(tabStep > 0 ? "nextCategory" : "previousCategory", nullptr, nullptr, 0);
 
@@ -1876,13 +1648,7 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 	if (openRaceMenu) {
 		if (open != _openPartsHidden) {
 			_openPartsHidden = open;
-			RE::GFxValue ui, part;
-			if (a_menuInstance.GetMember("ui", &ui)) {
-				for (const char* name : { "bottom", "identity" }) {
-					if (ui.GetMember(name, &part) && part.IsDisplayObject())
-						part.SetMember("_visible", RE::GFxValue(!open));
-				}
-			}
+			OpenRaceMenuCompat::ShowBars(a_menuInstance, !open);
 		}
 	} else if (open && tabStep == 0) {
 		RE::GFxValue tweens;
@@ -2163,7 +1929,7 @@ void RacePresets::ReadSome(RE::GFxMovieView* a_movie)
 	if (counts) {
 		RE::GFxValue out;
 		a_movie->CreateObject(&out);
-		const bool ok = CallCharGen(a_movie, "ReadPreset", std::format("{}\\{}", kPresetsDir, *counts), &out);
+		const bool ok = SKEE64Compat::CallCharGen(a_movie, "ReadPreset", std::format("{}\\{}", kPresetsDir, *counts), &out);
 
 		std::scoped_lock lock(_lock);
 		if (auto* entry = Find(*counts)) {
@@ -2247,11 +2013,8 @@ RacePresets::SwitchResult RacePresets::StepOpenLoad(RE::GFxMovieView* a_movie, R
 {
 	constexpr double kReloadAfter = 0.5;
 
-	const auto   path = std::format("{}\\{}", kPresetsDir, a_load.rel);
-	RE::GFxValue presets, sync, data;
-	if (!a_menu.GetMember("presets", &presets) || !presets.IsObject())
-		return SwitchResult::kFailed;
-	const bool syncing = presets.GetMember("sync", &sync) && sync.IsObject();
+	const auto path    = std::format("{}\\{}", kPresetsDir, a_load.rel);
+	const bool syncing = OpenRaceMenuCompat::IsSyncing(a_menu);
 
 	if (!a_load.applied) {
 		const auto result = StepSwitch(a_movie, a_menu, a_load.body, a_load.change);
@@ -2263,21 +2026,8 @@ RacePresets::SwitchResult RacePresets::StepOpenLoad(RE::GFxMovieView* a_movie, R
 			return Since(a_load.waitingSince) < kSwitchMax ? SwitchResult::kWaiting : SwitchResult::kFailed;
 		}
 
-		a_menu.Invoke("flush", nullptr, nullptr, 0);
-		OpenRaceMenuCompat::CallPart(a_menu, "colors", "clearTextureColors");
-		OpenRaceMenuCompat::CallPart(a_menu, "sculpt", "leave");
-		a_movie->CreateObject(&data);
-		if (!CallCharGen(a_movie, "LoadPreset", path, &data))
+		if (!OpenRaceMenuCompat::ApplyPreset(a_movie, a_menu, path))
 			return SwitchResult::kFailed;
-		OpenRaceMenuCompat::SendEvent(a_movie, a_menu, "RSM_RequestTintSave");
-
-		// Holds off its own loads and saves until the sliders are back
-		RE::GFxValue name;
-		a_movie->CreateObject(&sync);
-		a_movie->CreateString(&name, fs::path(a_load.rel).filename().string().c_str());
-		sync.SetMember("name", name);
-		sync.SetMember("data", data);
-		presets.SetMember("sync", sync);
 
 		a_load.applied      = true;
 		a_load.change.since = std::chrono::steady_clock::now();
@@ -2287,12 +2037,7 @@ RacePresets::SwitchResult RacePresets::StepOpenLoad(RE::GFxMovieView* a_movie, R
 	if (Since(a_load.change.since) < kReloadAfter)
 		return SwitchResult::kWaiting;
 	if (syncing) {
-		OpenRaceMenuCompat::CallBridge(a_movie, a_menu, "nativeCall", "ReloadSliders");
-		OpenRaceMenuCompat::SendEvent(a_movie, a_menu, "RSM_RequestTintLoad");
-		if (sync.GetMember("data", &data))
-			OpenRaceMenuCompat::CallPart(a_menu, "colors", "applyPreset", &data, 1);
-		presets.Invoke("cancelSync", nullptr, nullptr, 0);
-		a_menu.Invoke("publishReadiness", nullptr, nullptr, 0);
+		OpenRaceMenuCompat::FinishPreset(a_movie, a_menu);
 		return SwitchResult::kWaiting;
 	}
 	if (!CharacterReady(a_menu, RE::PlayerCharacter::GetSingleton()))
@@ -2320,7 +2065,7 @@ RacePresets::SwitchResult RacePresets::StepLoad(RE::GFxMovieView* a_movie, RE::G
 				a_load.waitingSince = std::chrono::steady_clock::now();
 			return Since(a_load.waitingSince) < kSwitchMax ? SwitchResult::kWaiting : SwitchResult::kFailed;
 		}
-		if (!CallCharGen(a_movie, "LoadPreset", path, &data))
+		if (!SKEE64Compat::CallCharGen(a_movie, "LoadPreset", path, &data))
 			return SwitchResult::kFailed;
 
 		// RaceMenu's file picker dispatches this event after CharGen succeeds. Its listener reloads the
@@ -2360,7 +2105,7 @@ bool RacePresets::SavePreset(RE::GFxMovieView* a_movie, const std::string& a_nam
 
 	std::error_code ec;
 	fs::create_directories(fs::path(kPresetsDir) / fs::path(rel).parent_path(), ec);
-	const bool ok = CallCharGen(a_movie, "SavePreset", std::format("{}\\{}", kPresetsDir, rel), nullptr);
+	const bool ok = SKEE64Compat::CallCharGen(a_movie, "SavePreset", std::format("{}\\{}", kPresetsDir, rel), nullptr);
 
 	Note(std::format("{} {}", ok ? "$RACE_PresetSaved"_T : "$RACE_PresetSaveFailed"_T, a_name), !ok);
 

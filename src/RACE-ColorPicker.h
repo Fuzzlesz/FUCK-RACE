@@ -1,5 +1,7 @@
 #pragma once
 
+#include "RACE-OpenRaceMenu.h"
+
 namespace FUCK
 {
 	class ColorPalette;
@@ -24,8 +26,9 @@ public:
 
 	// The replacement menu's picker (OpenRaceMenuCompat). It stays open but hidden while ours stands in, so its own preview, accept,
 	// and cancel still do the work
-	void InstallOpenHooks(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu);
 	void OnAdvanceOpenMenu(RE::GFxValue& a_menu);
+	void Answer(bool a_accept) { _openAsk = a_accept ? OpenAsk::kAccept : OpenAsk::kCancel; }
+	void KeepRecent(double a_color);  // one accepted there, whichever picker it came from
 	bool IsStandingIn() const { return _standingIn; }
 	void DrawOpenColor(float a_width);
 
@@ -40,11 +43,7 @@ private:
 	void UpdatePartColor(RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
 	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha);
 
-	struct HueSat
-	{
-		float hue;
-		float sat;
-	};
+	using HueSat = OpenRaceMenuCompat::HueSat;
 
 	float                        _rgba[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 	std::optional<std::uint32_t> _lastArgb;
