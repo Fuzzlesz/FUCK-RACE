@@ -1121,6 +1121,42 @@ RacePresets::SwitchResult RacePresets::StepSwitch(RE::GFxMovieView* a_movie, RE:
 
 // --- Files ---
 
+// A head shipped with a preset but not named as it is, e.g. Umbrael_Racemenu_Preset.nif for Umbrael_hdt_hair.jslot. Only when it's no
+// other preset's, it's the one head starting with the same word, and both were saved within a day, so a preset made later from the
+// same character doesn't get the old head
+void RacePresets::PairLooseHeads(std::vector<Entry>& a_found)
+{
+	constexpr auto kSavedWithin = std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::hours(24)).count();
+
+	const auto firstWord = [](const std::string& a_name) { return Lower(a_name.substr(0, a_name.find_first_of(" _-."))); };
+
+	std::set<std::string> names;
+	for (const auto& entry : a_found)
+		names.insert(Lower(entry.name));
+
+	std::unordered_map<std::string, std::vector<fs::path>> heads;
+	std::error_code ec;
+	for (auto it = fs::directory_iterator(kCharGenDir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+		const auto name = it->path().stem().string();
+		if (Lower(it->path().extension().string()) == ".nif" && !names.contains(Lower(name)))
+			heads[firstWord(name)].push_back(it->path());
+	}
+
+	for (auto& entry : a_found) {
+		if (!entry.pairedHead.empty())
+			continue;
+		const auto word = firstWord(entry.name);
+		const auto it   = heads.find(word);
+		if (word.empty() || word == "preset" || it == heads.end() || it->second.size() != 1)  // RaceMenu's default names start with Preset
+			continue;
+		const auto headTime = WriteTime(it->second.front());
+		if (std::abs(entry.fileTime - headTime) > kSavedWithin)
+			continue;
+		entry.pairedHead = it->second.front().string();
+		entry.headTime   = headTime;
+	}
+}
+
 std::vector<RacePresets::Entry> RacePresets::ScanFiles(const fs::path& a_portraits)
 {
 	std::vector<Entry> found;
@@ -1151,11 +1187,13 @@ std::vector<RacePresets::Entry> RacePresets::ScanFiles(const fs::path& a_portrai
 			entry.portrait    = (a_portraits / fs::path(entry.rel).replace_extension(".png")).string();
 			entry.fileTime    = WriteTime(it->path());
 			entry.headTime    = entry.pairedHead.empty() ? 0 : WriteTime(entry.pairedHead);
-			entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >=
-			                    (std::max)({ entry.fileTime, entry.pairedHead.empty() ? 0 : entry.headTime, g_portraitsStaleBefore.load() });
 			found.push_back(std::move(entry));
 		}
 	}
+	PairLooseHeads(found);
+
+	for (auto& entry : found)
+		entry.hasPortrait = fs::exists(entry.portrait, ec) && WriteTime(entry.portrait) >= (std::max)({ entry.fileTime, entry.headTime, g_portraitsStaleBefore.load() });
 
 	// The top folder first, then folders and names as a file list sorts them
 	std::ranges::sort(found, [](const Entry& a, const Entry& b) {
@@ -1834,8 +1872,11 @@ void RacePresets::OnAdvanceMovie(RE::GFxMovieView* a_movie, RE::GFxValue& a_menu
 				Note(std::format("{} {}", "$RACE_PresetLoadFailed"_T, fs::path(rel).stem().string()), true);
 				RaceCamera::GetSingleton()->HoldFraming(false);
 			} else {
-				if (Prefs().pairPresetHead)
-					_pairedHeadAfterLoad = PairedHeadPath(rel);
+				if (Prefs().pairPresetHead) {
+					std::scoped_lock lock(_lock);
+					if (const auto* entry = Find(rel))
+						_pairedHeadAfterLoad = entry->pairedHead;
+				}
 				StartPresetFraming();
 			}
 		}

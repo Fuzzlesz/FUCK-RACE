@@ -154,6 +154,7 @@ private:
 		kArgonian
 	};
 
+	static void               PairLooseHeads(std::vector<Entry>& a_found);
 	static std::vector<Entry> ScanFiles(const std::filesystem::path& a_portraits);
 	void MergeScan(std::vector<Entry> a_found);  // called with _lock held
 	void UpdateOpeningScan();
