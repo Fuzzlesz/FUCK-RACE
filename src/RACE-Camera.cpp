@@ -200,24 +200,8 @@ void RaceCamera::Revert()
 		ReturnToKeptView();
 }
 
-namespace
-{
-	// How wide the view is on screen, as FOVs compare by
-	float ViewWidth()
-	{
-		float horizontal = 0.0f, vertical = 0.0f;
-		return FUCK::GetCameraFov(horizontal, vertical) ? std::tan(RE::deg_to_rad(horizontal) * 0.5f) : 0.0f;
-	}
-}
-
 void RaceCamera::KeepNativeView()
 {
-	FUCK::CameraOffsets offsets;
-	_keptFov = FUCK::GetCameraOffsets(this, offsets) ? offsets.fov : 0.0f;
-	if (_fovEase == 0.0f)  // else opened again on the way back from the last, and what's shown isn't ours yet
-		_keptWidth = ViewWidth();
-	EaseFov(0.0f);
-
 	RestoreNativeView();
 	_restoreKept = false;
 	auto* camera = RE::PlayerCamera::GetSingleton();
@@ -228,22 +212,8 @@ void RaceCamera::KeepNativeView()
 void RaceCamera::KeepShownView()
 {
 	auto* camera = RE::PlayerCamera::GetSingleton();
-	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
-	if (!root)
-		return;
-	_returnFrom = MenuView{ root->local.translate, root->local.rotate };
-
-	const float width = ViewWidth();
-	_returnWidth.reset();
-	if (_keptFov > 0.0f && _keptWidth > 0.0f && width > 0.0f)
-		_returnWidth = width / _keptWidth;
-}
-
-// On the game's own FOV rather than the camera's offsets, as FUCK eases to those itself, so they'd trail behind the view
-void RaceCamera::EaseFov(float a_change)
-{
-	if (auto* camera = RE::PlayerCamera::GetSingleton())
-		camera->GetRuntimeData2().worldFOV += a_change - std::exchange(_fovEase, a_change);
+	if (auto* root = camera ? camera->cameraRoot.get() : nullptr)
+		_shownView = MenuView{ root->local.translate, root->local.rotate };
 }
 
 void RaceCamera::ReturnToKeptView()
@@ -255,9 +225,15 @@ void RaceCamera::ReturnToKeptView()
 		return;
 	ShowKeptView();
 	_keptView.reset();
-	_tabViewFrom    = std::exchange(_returnFrom, std::nullopt);
-	_tabViewElapsed = 0.0f;
-	_tabViewSeconds = RETURN_SECONDS;
+	EaseView(RETURN_SECONDS);
+}
+
+// The camera under FUCK's is RaceMenu's, which can jump, so FUCK eases over from the last view on screen
+void RaceCamera::EaseView(float a_seconds)
+{
+	constexpr float MARGIN = 0.1f;  // FUCK averages its steps, so it can finish a little after
+	if (FUCK::EaseCamera(this, a_seconds))
+		_easeLeft = a_seconds + MARGIN;
 }
 
 void RaceCamera::ShowView(const std::optional<MenuView>& a_view) const
@@ -284,16 +260,6 @@ void RaceCamera::RestoreNativeView()
 	const bool restoreLateRotation = root && _composedView && lateRotation &&
 	                                 root->local.rotate == _composedView->rotation;
 
-	// Unblend our tab ease first, so FUCK can recognise and undo the transform it applied.
-	const auto unblended       = std::exchange(_tabViewUnblended, std::nullopt);
-	const bool unblendPosition = root && _composedView && unblended &&
-	                             NearlyEqual(root->local.translate, _composedView->position);
-	const bool unblendRotation = root && _composedView && unblended &&
-	                             root->local.rotate == _composedView->rotation;
-	if (unblendPosition)
-		root->local.translate = unblended->position;
-	if (unblendRotation)
-		root->local.rotate = unblended->rotation;
 	FUCK::RevertCamera(this);
 
 	// Undo our correction component by component. RaceMenu may already have moved or turned the camera in its input handler
@@ -309,7 +275,7 @@ void RaceCamera::RestoreNativeView()
 		root->local.translate = restoreLatePosition ? *latePosition : _nativeCameraView.position;
 	if (restoreRotation)
 		root->local.rotate = restoreLateRotation ? *lateRotation : _nativeCameraView.rotation;
-	if (restorePosition || restoreRotation || unblendPosition || unblendRotation) {
+	if (restorePosition || restoreRotation) {
 		RE::NiUpdateData ctx;
 		root->Update(ctx);
 	}
@@ -593,7 +559,7 @@ void RaceCamera::RestoreComposedViewAfterNativeUpdate(RE::NiNode* a_root)
 		widget->IsSystemMenuTakingInput() || widget->IsFittingRoomOpen() || !FUCK::IsCameraSessionActive(this))
 		return;
 
-	if (!_faceFramed && !_tabViewFrom) {
+	if (!_faceFramed && _easeLeft <= 0.0f) {
 		if (!widget->IsOnSlidersTab())
 			return;
 		auto*       player              = RE::PlayerCharacter::GetSingleton();
@@ -640,60 +606,20 @@ void RaceCamera::Update(float a_interval)
 		ApplyFaceFraming();
 	}
 
-	EaseFov(0.0f);  // off while FUCK works out its own
+	// RaceMenu can choose a fresh view as the tab's switched
+	if (wasFaceFramed != _faceFramed)
+		EaseView(TAB_VIEW_SECONDS);
+	_easeLeft = std::max(_easeLeft - std::min(a_interval, 0.1f), 0.0f);
+
 	FUCK::UpdateCamera(this, a_interval);
 
-	const auto previous = std::exchange(_composedView, std::nullopt);
-	if (!FUCK::IsCameraSessionActive(this)) {
-		_tabViewFrom.reset();
+	_composedView.reset();
+	if (!FUCK::IsCameraSessionActive(this))
 		return;
-	}
 
 	auto* camera = RE::PlayerCamera::GetSingleton();
-	auto* root   = camera ? camera->cameraRoot.get() : nullptr;
-	if (!root) {
-		_tabViewFrom.reset();
-		return;
-	}
-
-	const MenuView composed{ root->local.translate, root->local.rotate };
-	if (wasFaceFramed != _faceFramed && previous) {
-		_tabViewFrom    = previous;
-		_tabViewElapsed = 0.0f;
-		_tabViewSeconds = TAB_VIEW_SECONDS;
-		_returnWidth.reset();
-	}
-
-	// RaceMenu can choose a fresh native pose during a tab switch. Ease from the last
-	// displayed pose to the destination after the native camera and the framework have both run.
-	_composedView = composed;
-	if (_tabViewFrom) {
-		constexpr float MAX_STEP = 0.05f;  // so a hitch, as when a menu closes, can't skip part of the way
-
-		const float progress = _tabViewElapsed / _tabViewSeconds;
-		if (progress >= 1.0f) {
-			_tabViewFrom.reset();
-			_returnWidth.reset();
-		} else {
-			const float t         = progress * progress * (3.0f - 2.0f * progress);
-			const auto& from      = *_tabViewFrom;
-			_tabViewUnblended     = composed;
-			root->local.translate = from.position + (composed.position - from.position) * t;
-			root->local.rotate    = t == 0.0f ? from.rotation : BlendCameraRotation(from.rotation, composed.rotation, t);
-			_composedView         = MenuView{ root->local.translate, root->local.rotate };
-
-			// The FOV back with it. Their size on screen goes by the distance times the width, so blending the width's inverse keeps them
-			// from swelling or shrinking on the way
-			if (_returnWidth) {
-				const float width = 1.0f / std::lerp(1.0f / *_returnWidth, 1.0f, t);
-				EaseFov(RE::rad_to_deg(std::atan(std::tan(RE::deg_to_rad(_keptFov) * 0.5f) * width) * 2.0f) - _keptFov);
-			}
-
-			RE::NiUpdateData ctx;
-			root->Update(ctx);
-			_tabViewElapsed += std::clamp(a_interval, 0.0f, MAX_STEP);
-		}
-	}
+	if (auto* root = camera ? camera->cameraRoot.get() : nullptr)
+		_composedView = MenuView{ root->local.translate, root->local.rotate };
 }
 
 void RaceCamera::OnCameraUpdate(FUCK::CameraControlState& a_state, float)
@@ -903,13 +829,10 @@ void RaceCamera::EndSession()
 	_cameraCorrected = false;
 	_cameraRace      = nullptr;
 	_keptView.reset();
-	_returnFrom.reset();
-	_returnWidth.reset();
-	EaseFov(0.0f);
+	_shownView.reset();
 	_restoreKept = false;
+	_easeLeft    = 0.0f;
 	_composedView.reset();
-	_tabViewFrom.reset();
-	_tabViewUnblended.reset();
 	_lateNativePosition.reset();
 	_lateNativeRotation.reset();
 	_lastSliderView.reset();
