@@ -608,7 +608,7 @@ namespace
 			return file ? file->GetFilename() : std::string_view{};
 		};
 		const auto same = [](std::string_view a, std::string_view b) { return !a.empty() && a.size() == b.size() && _strnicmp(a.data(), b.data(), a.size()) == 0; };
-		static constexpr std::string_view kGameFiles[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+		constexpr std::string_view kGameFiles[] = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
 
 		const auto faceFile = fileOf(a_face);
 		const auto score    = [&](RE::TESRace* a_race) {
@@ -625,47 +625,10 @@ namespace
 		std::ranges::stable_sort(a_races, [&](RE::TESRace* a, RE::TESRace* b) { return score(a) < score(b); });
 	}
 
-	// A head part's morph file that isn't a FaceGen morph, as the game's file system resolves it, else "". One crashes the game while
-	// the head is built, on the player as on a portrait's copy, e.g. a BodySlide body morph built to the head's own .tri path
-	std::string BrokenMorphOf(RE::BGSHeadPart* a_part, int a_depth = 0)
-	{
-		static std::mutex                                   lock;
-		static std::unordered_map<std::string, bool>        checked;  // by path, lowercased: whether it's a FaceGen morph
-		if (!a_part || a_depth > 4)
-			return {};
-		for (auto& morph : a_part->morphs) {
-			const char* model = morph.GetModel();
-			if (!model || !*model)
-				continue;
-			const auto key = Lower(model);
-			bool       good;
-			{
-				std::scoped_lock guard(lock);
-				const auto       found = checked.find(key);
-				if (found == checked.end()) {
-					// A missing file the game skips, so only one that's there and isn't a FaceGen morph counts
-					RE::BSResourceNiBinaryStream stream(std::format("Meshes\\{}", model));
-					char                         magic[8]{};
-					good = !stream.good() || !stream.read(magic, 8) || std::string_view(magic, 5) == "FRTRI";
-					checked.emplace(key, good);
-				} else {
-					good = found->second;
-				}
-			}
-			if (!good)
-				return model;
-		}
-		for (auto* extra : a_part->extraParts) {
-			if (auto broken = BrokenMorphOf(extra, a_depth + 1); !broken.empty())
-				return broken;
-		}
-		return {};
-	}
-
 	// Read the .jslot for race and sex clues, since RaceMenu's preset reader only gives us the names of the parts.
 	// Eyes or brows can narrow down the races when several share a face. Return false if the .jslot can't be read
 	bool ReadBody(const fs::path& a_file, std::vector<RE::TESRace*>& a_races, int& a_sex,
-		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr, std::string* a_brokenMorph = nullptr,
+		std::vector<std::string>* a_mods = nullptr, std::vector<std::string>* a_missing = nullptr,
 		std::vector<std::pair<std::string, bool>>* a_parts = nullptr)
 	{
 		const auto preset = ReadJslot(a_file);
@@ -711,8 +674,6 @@ namespace
 				face = head;
 			else if (head)
 				others.push_back(head);
-			if (a_brokenMorph && a_brokenMorph->empty())
-				*a_brokenMorph = BrokenMorphOf(head);
 
 			if (a_parts && head) {
 				const char* name = head->GetFullName();
@@ -1239,7 +1200,6 @@ void RacePresets::MergeScan(std::vector<Entry> a_found)
 			entry.races          = std::move(old->races);
 			entry.sex            = old->sex;
 			entry.damaged        = old->damaged;
-			entry.brokenMorph    = std::move(old->brokenMorph);
 		}
 	}
 	_entries = std::move(a_found);
@@ -1941,9 +1901,8 @@ bool RacePresets::ReadBodyOf(const std::string& a_rel)
 	std::vector<RE::TESRace*> races;
 	int                       sex = -1;
 	std::vector<std::string>  mods, missing;
-	std::string               broken;
 	std::vector<std::pair<std::string, bool>> parts;
-	const bool good = ReadBody(fs::path(kPresetsDir) / a_rel, races, sex, &mods, &missing, &broken, &parts) && broken.empty();
+	const bool good = ReadBody(fs::path(kPresetsDir) / a_rel, races, sex, &mods, &missing, &parts);
 
 	std::scoped_lock lock(_lock);
 	if (auto* entry = Find(a_rel)) {
@@ -1954,7 +1913,6 @@ bool RacePresets::ReadBodyOf(const std::string& a_rel)
 		entry->races       = std::move(races);
 		entry->sex         = sex;
 		entry->damaged     = !good;
-		entry->brokenMorph = std::move(broken);
 	}
 	return good;
 }
@@ -2629,9 +2587,7 @@ void RacePresets::StepPortraits()
 {
 	// Held throughout, as the window reads the progress
 	std::scoped_lock lock(_lock);
-	// A copy's head is built on the game's worker threads from models they share, so one is let go only while no head is being built
-	if (!HeadBuilding())
-		DeleteDone();
+	DeleteDone();
 
 	// The clock moves by the frame, at most a little, so a pause in the game isn't counted against a copy
 	const auto now = std::chrono::steady_clock::now();
@@ -2653,13 +2609,6 @@ void RacePresets::StepPortraits()
 		FinishPortraits(false);
 }
 
-// A copy being dressed, or its head being built till its own face is there. Once it is, its settling, texture wait and render overlap
-// the next copy's, which is most of what makes a batch quick
-bool RacePresets::HeadBuilding() const
-{
-	return std::ranges::any_of(_copies, [](const Copy& a_copy) { return a_copy.step == Step::kDress || (a_copy.step == Step::kBuild && !a_copy.settledFace); });
-}
-
 void RacePresets::StepCopy(Copy& a_copy)
 {
 	auto next = [&](Step a_step) {
@@ -2677,8 +2626,9 @@ void RacePresets::StepCopy(Copy& a_copy)
 			// The load request is still in _loadAsk when StepPortraits runs. Let active copies finish without starting another
 			if (_portraits.queue.empty() || _loadAsk || _pendingLoad || _clock < _holdCopiesUntil)
 				break;
-			// One head at a time, as two built at once can share a head model one of them is still filling in
-			if (HeadBuilding())
+			// RaceMenu and FaceGen can still be dressing or building another copy.
+			// Once its own face is present, its settling, texture wait and render can overlap the next copy.
+			if (std::ranges::any_of(_copies, [](const Copy& copy) { return copy.step == Step::kDress || (copy.step == Step::kBuild && !copy.settledFace); }))
 				break;
 			a_copy.rel = _portraits.queue.back();
 			_portraits.queue.pop_back();
@@ -2700,12 +2650,7 @@ void RacePresets::StepCopy(Copy& a_copy)
 			// Its race and sex, should the list not have read it yet
 			auto* entry = Find(a_copy.rel);
 			if (entry && !entry->bodyRead && entry->races.empty() && entry->sex < 0)
-				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex, nullptr, nullptr, &entry->brokenMorph);
-			if (entry && !entry->brokenMorph.empty()) {
-				entry->damaged = true;
-				FinishCopy(a_copy, std::format("its head's morph file {} isn't a FaceGen morph", entry->brokenMorph).c_str());
-				break;
-			}
+				ReadBody(fs::path(kPresetsDir) / entry->rel, entry->races, entry->sex);
 			if (!entry || !PlaceCopy(a_copy, *entry)) {
 				FinishCopy(a_copy, entry ? "could not place copy" : "preset missing");
 				break;
@@ -2760,7 +2705,6 @@ void RacePresets::StepCopy(Copy& a_copy)
 					FinishCopy(a_copy, "head did not match copy");
 					break;
 				}
-				logger::info("Presets: {} came out with another head, building it again ({} of {})", a_copy.rel, a_copy.rebuilds, kRebuildsMax);
 				a_copy.settledFace.reset();
 				a_copy.ref->Disable();
 				a_copy.enableAt = _clock + kRebuildGap;
@@ -3069,8 +3013,7 @@ void RacePresets::DrawHosted(float a_height, HostPick a_select, HostPick a_load,
 				break;
 			if (entry.bodyRead)
 				continue;
-			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.brokenMorph, &entry.parts) ||
-			                 !entry.brokenMorph.empty();
+			entry.damaged  = !ReadBody(fs::path(kPresetsDir) / entry.rel, entry.races, entry.sex, &entry.mods, &entry.missingMods, &entry.parts);
 			entry.bodyRead = true;
 		}
 	}
@@ -3403,9 +3346,7 @@ bool RacePresets::DrawCards(float a_height, bool a_focus)
 			if (_showCardTips && r.hovered && !mouseMenu) {
 				// Its path without the extension, as every preset here is a .jslot
 				std::string tip = fs::path(entry.rel).replace_extension().string();
-				if (!entry.brokenMorph.empty())
-					tip += std::format("\n{}\n{}", "$RACE_PresetBrokenMorph"_T, entry.brokenMorph);
-				else if (entry.damaged)
+				if (entry.damaged)
 					tip += std::format("\n{}", "$RACE_PresetDamaged"_T);
 				if (entry.crashed)
 					tip += std::format("\n{}", "$RACE_PresetPortraitCrashed"_T);
@@ -3667,7 +3608,7 @@ void RacePresets::DrawFooter()
 		FUCK::SameLine();
 		const float room = std::max(0.0f, statusW - FUCK::CalcTextSize(name.c_str()).x - spacing);
 		if (selected->damaged)
-			FUCK::TextColored(kNoteBad, "%s", Fit(selected->brokenMorph.empty() ? "$RACE_PresetDamagedShort"_T : "$RACE_PresetBrokenMorphShort"_T, room).c_str());
+			FUCK::TextColored(kNoteBad, "%s", Fit("$RACE_PresetDamagedShort"_T, room).c_str());
 		else if (!selected->missingMods.empty())
 			FUCK::TextColored(kNoteBad, "%s", Fit(std::format("{} {}", "$RACE_PresetMissingCount"_T, selected->missingMods.size()), room).c_str());
 		else if (!selected->folder.empty())
