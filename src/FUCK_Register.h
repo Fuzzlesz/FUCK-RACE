@@ -368,6 +368,8 @@ public:
 		const bool parts    = RaceWidget::GetSingleton()->IsPartsToggleShown();
 		bool&      picker   = OpenRaceMenuCompat::IsActive() ? settings->widget.replaceOpenParts : settings->widget.replaceParts;
 		bool&      shown    = colors ? settings->widget.replaceOpenColors : parts ? picker : presets;
+		// The window has no padding, so its edge would cut into the label's first letter
+		FUCK::SetCursorPosX(FUCK::GetCursorPos().x + FUCK::Scale(4.0f));
 		if (FUCK::Checkbox(colors ? "$RACE_ReplaceOpenColors"_T : parts ? "$RACE_ReplaceParts"_T : "$RACE_ReplacePresets"_T, &shown, false, true))
 			settings->Save();
 		FUCK::PopScale();
