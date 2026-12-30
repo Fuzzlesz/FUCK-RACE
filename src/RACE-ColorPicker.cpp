@@ -738,6 +738,12 @@ void RaceColorPicker::SendColor(RE::GFxMovieView* a_movie, RE::GFxValue& a_color
 	// Same as a native slider change: move the sliders, then send the preview event
 	colorSelector.Invoke("setColor", nullptr, args, 2);
 
+	// The handles wait on a timer that stalls while our picker is in use, so we move them here
+	for (const char* name : { "hSlider", "sSlider", "vSlider", "aSlider" }) {
+		if (RE::GFxValue slider; colorSelector.GetMember(name, &slider) && slider.IsObject())
+			slider.Invoke("updateThumb", nullptr, nullptr, 0);
+	}
+
 	RE::GFxValue event;
 	a_movie->CreateObject(&event);
 	event.SetMember("color", args[0]);
