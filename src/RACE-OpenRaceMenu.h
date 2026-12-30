@@ -80,6 +80,18 @@ namespace OpenRaceMenuCompat
 	void                    ShowOwnPartPicker(RE::GFxValue& a_menu, std::uint32_t a_index);  // back to its own, on the part ours was on
 	void                    ReopenPartPicker(RE::GFxValue& a_menu);                          // over to ours, from its own
 
+	// The colour of what's picked there, in either picker. Hair's for hair, beards, and brows
+	struct PartColor
+	{
+		RE::GFxValue  tint;
+		double        type;
+		double        index;
+		std::uint32_t argb;
+		std::uint32_t glow;
+	};
+	std::optional<PartColor> GetPartColor(RE::GFxValue& a_menu);
+	void                     SetPartColor(RE::GFxValue& a_menu, const PartColor& a_part, std::uint32_t a_argb, bool a_glow);
+
 	// Presets. A load as its own does it, less its return to the sliders: ApplyPreset(), then FinishPreset() once the character's had a moment
 	void ShowPresetBrowser(RE::GFxValue& a_menu, bool a_show);
 	bool IsLoadingPreset(RE::GFxValue& a_menu);  // its own browser part way through a race or sex switch, or a load

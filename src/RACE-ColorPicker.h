@@ -44,6 +44,7 @@ private:
 	void ApplyWhileBusy(RE::GFxValue& a_menuInstance);
 
 	void QueueColor(std::uint32_t a_argb);
+	void UpdateOpenPartColor(RE::GFxValue& a_menu, std::optional<std::uint32_t> a_argb);  // the replacement menu's
 	void UpdatePartColor(RE::GFxMovieView* a_movie, RE::GFxValue& a_menuInstance, std::optional<std::uint32_t> a_argb);
 	void DrawPalette(FUCK::ColorPalette& a_palette, const char* a_id, const char* a_title, bool a_noAlpha, bool a_glow = false);
 

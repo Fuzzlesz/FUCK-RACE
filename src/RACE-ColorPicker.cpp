@@ -506,6 +506,7 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 	_standingIn                = stand && OpenRaceMenuCompat::GetColorPicker(a_menu, picker);
 	if (!_standingIn) {
 		_openQueued.reset();
+		UpdateOpenPartColor(a_menu, open ? std::nullopt : argb);
 		return;
 	}
 
@@ -538,6 +539,56 @@ void RaceColorPicker::OnAdvanceOpenMenu(RE::GFxValue& a_menu)
 		OpenRaceMenuCompat::CloseColorPicker(picker, ask == OpenAsk::kAccept);
 		_standingIn = false;
 	}
+}
+
+void RaceColorPicker::UpdateOpenPartColor(RE::GFxValue& a_menu, std::optional<std::uint32_t> a_argb)
+{
+	constexpr double FIRST_OVERLAY = 256.0;  // RaceMenuDefines.TINT_TYPE_BODYPAINT
+
+	std::optional<std::uint32_t> glow;
+	{
+		std::scoped_lock lock(_pendingLock);
+		glow = std::exchange(_pendingGlow, std::nullopt);
+	}
+
+	const auto part = OpenRaceMenuCompat::GetPartColor(a_menu);
+	if (!part) {
+		SetPartTint(std::nullopt);
+		_glowShown = false;
+		_partQueued.reset();
+		_glowQueued.reset();
+		if (auto sent = std::exchange(_partSent, std::nullopt)) {
+			std::scoped_lock lock(_pendingLock);
+			_acceptedArgb = sent;
+		}
+		return;
+	}
+
+	if (a_argb)
+		_partQueued = a_argb;
+	if (glow)
+		_glowQueued = glow;
+	const double now  = FUCK::GetTime();
+	auto         argb = part->argb;
+	if (_partQueued && now - _partLastSend >= APPLY_INTERVAL) {
+		OpenRaceMenuCompat::SetPartColor(a_menu, *part, *_partQueued, false);
+		argb          = *_partQueued;
+		_partSent     = _partQueued;
+		_partLastSend = now;
+		_partQueued.reset();
+	}
+	if (_glowQueued && now - _glowLastSend >= APPLY_INTERVAL) {
+		OpenRaceMenuCompat::SetPartColor(a_menu, *part, *_glowQueued, true);
+		_glowLastSend = now;
+		_glowArgb     = *_glowQueued;
+		_glowQueued.reset();
+	} else {
+		_glowArgb = _glowQueued.value_or(part->glow);
+	}
+
+	_partArgb  = _partQueued.value_or(argb);
+	_glowShown = part->type >= FIRST_OVERLAY;
+	SetPartTint(part->type, part->index);
 }
 
 void RaceColorPicker::DrawOpenColor(float a_width)

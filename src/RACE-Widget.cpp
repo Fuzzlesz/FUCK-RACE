@@ -481,7 +481,7 @@ void RaceWidget::UpdateState()
 	const bool openColor = OpenRaceMenuCompat::IsActive() && RaceColorPicker::GetSingleton()->IsStandingIn();
 
 	if (OpenRaceMenuCompat::IsActive()) {
-		_isMenuFaded      = OpenRaceMenuCompat::IsPanelOpen() && !openColor;
+		_isMenuFaded      = OpenRaceMenuCompat::IsPanelOpen() && !openColor && !partColor;
 		_isPartsPanelOpen = OpenRaceMenuCompat::IsPartsPanelOpen();
 	} else {
 		_isMenuFaded      = hasMenu && !showColor && !partColor && IsModeSelectFaded(menuInstance);

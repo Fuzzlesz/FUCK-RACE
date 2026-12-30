@@ -461,6 +461,74 @@ namespace OpenRaceMenuCompat
 		browser.Invoke("open", nullptr, &slider, 1);
 	}
 
+	std::optional<PartColor> GetPartColor(RE::GFxValue& a_menu)
+	{
+		constexpr double TINT_TYPE_HAIR = 128.0;  // RaceMenuDefines.TINT_TYPE_HAIR
+
+		RE::GFxValue browser, colors, slider, tint, editable;
+		if (!g_partPicker || !GetPartBrowser(a_menu, browser) || !a_menu.GetMember("colors", &colors) || !colors.IsObject())
+			return std::nullopt;
+
+		std::optional<double> type, index;
+		const auto            kind = Text(browser, "kind");
+		if (kind == "part") {
+			// Every part of a slider's the same type, so the first will do
+			RE::GFxValue items, item, cache;
+			if (!browser.GetMember("items", &items) || !items.IsArray())
+				return std::nullopt;
+			const RE::BGSHeadPart* headPart = nullptr;
+			for (std::uint32_t i = 0; !headPart && i < items.GetArraySize(); ++i) {
+				if (items.GetElement(i, &item) && item.IsObject() && item.GetMember("cache", &cache) && cache.IsObject())
+					headPart = RE::TESForm::LookupByID<RE::BGSHeadPart>(static_cast<RE::FormID>(Number(cache, "formId").value_or(0.0)));
+			}
+			using Type = RE::BGSHeadPart::HeadPartType;
+			if (!headPart || (headPart->type != Type::kHair && headPart->type != Type::kFacialHair && headPart->type != Type::kEyebrows))
+				return std::nullopt;
+			type  = TINT_TYPE_HAIR;
+			index = 0.0;
+		} else if (kind == "texture" && browser.GetMember("tint", &tint) && tint.IsObject()) {
+			type  = Number(tint, "type");
+			index = Number(tint, "index");
+		} else if (kind == "mask" && browser.Invoke("slider", &slider, nullptr, 0) && slider.IsObject()) {
+			type  = Number(browser, "tintType");
+			index = Number(slider, "value");  // -1 for none, which has no colour
+		}
+		if (!type || !index || *index < 0.0)
+			return std::nullopt;
+
+		// Asked for again each time, as its list's replaced whenever RaceMenu's script answers
+		PartColor    part{ {}, *type, *index, 0, 0 };
+		RE::GFxValue args[2]{ RE::GFxValue(*type), RE::GFxValue(*index) };
+		if (!colors.Invoke("findTint", &part.tint, args, 2) || !part.tint.IsObject() ||
+			!colors.Invoke("editable", &editable, &part.tint, 1) || !editable.IsBool() || !editable.GetBool())
+			return std::nullopt;
+		const auto color = [&](const char* a_name) {
+			return static_cast<std::uint32_t>(static_cast<std::int64_t>(Number(part.tint, a_name).value_or(0.0)));
+		};
+		part.argb = color("color");
+		part.glow = color("glow");
+		return part;
+	}
+
+	void SetPartColor(RE::GFxValue& a_menu, const PartColor& a_part, std::uint32_t a_argb, bool a_glow)
+	{
+		constexpr double FACE_TINT_TYPES = 15.0;
+		constexpr double MAX_TINTS       = 15.0;
+
+		RE::GFxValue colors, count;
+		if (!a_menu.GetMember("colors", &colors) || !colors.IsObject())
+			return;
+		// Its limit on face tints, without its message, which would close the picker
+		if (a_part.type < FACE_TINT_TYPES && (a_part.argb >> 24) == 0 && (a_argb >> 24) != 0 &&
+			colors.Invoke("tintCount", &count, nullptr, 0) && count.IsNumber() && count.GetNumber() >= MAX_TINTS)
+			return;
+
+		RE::GFxValue args[3]{ a_part.tint, RE::GFxValue(static_cast<double>(static_cast<std::int32_t>(a_argb))), RE::GFxValue(a_glow) };
+		if (!a_glow)
+			colors.Invoke("rememberTextureColor", nullptr, args, 2);  // kept for the next texture, as with one from its own picker
+		colors.Invoke("applyTintColor", nullptr, args, 3);
+	}
+
 	// --- Presets ---
 
 	void ShowPresetBrowser(RE::GFxValue& a_menu, bool a_show)
